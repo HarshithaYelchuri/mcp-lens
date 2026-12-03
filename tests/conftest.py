@@ -53,11 +53,15 @@ def agents(monkeypatch) -> dict[str, Agent]:
 
 
 @pytest.fixture
-async def gateway_url(upstreams, agents) -> AsyncIterator[str]:
+def audit_events() -> list[dict]:
+    return []
+
+
+@pytest.fixture
+async def gateway_url(upstreams, agents, audit_events) -> AsyncIterator[str]:
     """The gateway on a real socket, so requests go through the same auth stack as production."""
-    server = uvicorn.Server(
-        uvicorn.Config(build_app(upstreams, agents), port=0, log_level="warning")
-    )
+    app = build_app(upstreams, agents, audit=audit_events.append)
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(server.serve)
         while not server.started:

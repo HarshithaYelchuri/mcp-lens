@@ -21,4 +21,5 @@ def main() -> None:
     except (OSError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 
-    uvicorn.run(app, host=args.host, port=args.port)
+    # stdout carries the audit trail and nothing else; uvicorn logs stay on stderr.
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)

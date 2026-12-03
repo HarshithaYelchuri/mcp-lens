@@ -16,6 +16,7 @@ Early. What works today:
 - Tools re-exposed as `<upstream>__<tool>`, so names never clash
 - Every agent authenticates with its own bearer token
 - Per-agent allow/deny rules: an agent cannot list or call a tool its policy does not allow
+- An audit trail of every tool call, allowed or not
 
 ## Try it
 
@@ -65,6 +66,29 @@ agents:
 
 Nothing is allowed by default. A call to a forbidden tool is answered exactly like a
 call to a tool that does not exist, so an agent cannot discover what it is being denied.
+
+## Audit trail
+
+Every tool call produces one JSON line on stdout, whether it went through or not.
+Server logs go to stderr, so stdout can be piped straight into a file or a log shipper.
+
+```sh
+uv run mcp-warden --config examples/warden.yaml > audit.jsonl
+```
+
+```json
+{"time": "2026-12-03T16:54:58.004+00:00", "agent": "assistant", "tool": "notes__delete_note", "arguments": {"title": "standup"}, "outcome": "denied"}
+{"time": "2026-12-03T16:54:58.043+00:00", "agent": "admin", "tool": "notes__delete_note", "arguments": {"title": "standup"}, "outcome": "ok", "ms": 12.31}
+```
+
+| outcome  | meaning                                                        |
+| -------- | -------------------------------------------------------------- |
+| `ok`     | the upstream ran the tool                                      |
+| `error`  | the upstream ran the tool and it reported an error             |
+| `denied` | refused by the gateway; the upstream was never contacted       |
+| `failed` | the upstream could not be reached, or the call was cancelled   |
+
+Arguments are recorded as sent, so treat the audit trail as sensitive data.
 
 ## Development
 

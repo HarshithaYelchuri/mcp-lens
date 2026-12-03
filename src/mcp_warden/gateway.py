@@ -3,12 +3,15 @@
 The gateway owns no tools of its own. It holds one client connection per upstream
 server and re-exposes their tools under a ``<upstream>__<tool>`` name, so a single
 endpoint can front many servers without name clashes. Each agent only ever sees,
-and can only call, the tools its policy allows.
+and can only call, the tools its policy allows, and every call is audited.
 """
 
 import hashlib
-from collections.abc import AsyncIterator, Mapping
+import json
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from mcp import Client, MCPError, StdioServerParameters, types
@@ -33,12 +36,24 @@ Target = StdioServerParameters | str | Server[Any] | MCPServer
 Upstreams = dict[str, Client]
 Context = ServerRequestContext[Upstreams]
 
+# Receives one event per tool call: who called what, with which arguments, and how it ended.
+Audit = Callable[[dict[str, Any]], None]
+
+
+def audit_to_stdout(event: dict[str, Any]) -> None:
+    """Write the event as a JSON line, flushed per event so a crash cannot lose the tail."""
+    print(json.dumps(event), flush=True)
+
 
 def build_app(
-    targets: Mapping[str, Target], agents: Mapping[str, Agent], *, host: str = "127.0.0.1"
+    targets: Mapping[str, Target],
+    agents: Mapping[str, Agent],
+    *,
+    audit: Audit = audit_to_stdout,
+    host: str = "127.0.0.1",
 ) -> Starlette:
     """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth."""
-    return _build_server(targets, agents).streamable_http_app(
+    return _build_server(targets, agents, audit).streamable_http_app(
         host=host,
         token_verifier=_AgentTokens(agents),
         # The SDK only enables bearer auth alongside OAuth settings. Tokens here are static,
@@ -65,7 +80,9 @@ def _digest(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
-def _build_server(targets: Mapping[str, Target], agents: Mapping[str, Agent]) -> Server[Upstreams]:
+def _build_server(
+    targets: Mapping[str, Target], agents: Mapping[str, Agent], audit: Audit
+) -> Server[Upstreams]:
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
         async with AsyncExitStack() as stack:
@@ -74,17 +91,17 @@ def _build_server(targets: Mapping[str, Target], agents: Mapping[str, Agent]) ->
                 for name, target in targets.items()
             }
 
-    def caller() -> Agent:
+    def caller() -> tuple[str, Agent]:
         token = get_access_token()
         if token is None:
             # Unreachable behind build_app's auth middleware; fail closed if mounted without it.
             raise MCPError(INVALID_REQUEST, "Unauthenticated")
-        return agents[token.client_id]
+        return token.client_id, agents[token.client_id]
 
     async def list_tools(
         ctx: Context, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
-        agent = caller()
+        _, agent = caller()
         tools: list[types.Tool] = []
         for upstream, client in ctx.lifespan_context.items():
             for tool in await _all_tools(client):
@@ -94,14 +111,30 @@ def _build_server(targets: Mapping[str, Target], agents: Mapping[str, Agent]) ->
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(ctx: Context, params: types.CallToolRequestParams) -> types.CallToolResult:
-        agent = caller()
+        name, agent = caller()
+        event = {
+            "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "agent": name,
+            "tool": params.name,
+            "arguments": params.arguments or {},
+        }
         upstream, _, tool = params.name.partition(SEPARATOR)
         client = ctx.lifespan_context.get(upstream)
         # Policy is checked before the upstream is asked, and a refusal reads the same as
         # an unknown name, so an agent cannot probe for tools it is not allowed to see.
         if client is None or not tool or not agent.permits(upstream, tool):
+            audit(event | {"outcome": "denied"})
             raise MCPError(INVALID_PARAMS, f"Unknown tool: {params.name}")
-        return await client.call_tool(tool, params.arguments)
+
+        started = time.perf_counter()
+        outcome = "failed"  # until the upstream answers; also covers a cancelled call
+        try:
+            result = await client.call_tool(tool, params.arguments)
+            outcome = "error" if result.is_error else "ok"
+            return result
+        finally:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            audit(event | {"outcome": outcome, "ms": elapsed_ms})
 
     return Server(
         "mcp-warden",

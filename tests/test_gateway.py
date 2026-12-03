@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import httpx2
 import pytest
 from mcp import MCPError
@@ -89,6 +91,47 @@ async def test_request_without_a_valid_token_is_refused(gateway_url, headers):
         response = await http.post(gateway_url, json=request)
 
     assert response.status_code == 401
+
+
+async def test_successful_call_is_audited(connect, audit_events):
+    async with connect("reader-secret") as reader:
+        await reader.call_tool("notes__read_note", {"title": "todo"})
+
+    [event] = audit_events
+    assert datetime.fromisoformat(event.pop("time")).tzinfo is not None
+    assert event.pop("ms") >= 0
+    assert event == {
+        "agent": "reader",
+        "tool": "notes__read_note",
+        "arguments": {"title": "todo"},
+        "outcome": "ok",
+    }
+
+
+async def test_denied_call_is_audited(connect, audit_events):
+    async with connect("reader-secret") as reader:
+        with pytest.raises(MCPError):
+            await reader.call_tool("notes__delete_note", {"title": "todo"})
+
+    [event] = audit_events
+    assert event["agent"] == "reader"
+    assert event["tool"] == "notes__delete_note"
+    assert event["outcome"] == "denied"
+
+
+async def test_tool_error_is_audited(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        await admin.call_tool("math__nope", {})
+
+    [event] = audit_events
+    assert event["outcome"] == "error"
+
+
+async def test_listing_tools_is_not_audited(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        await admin.list_tools()
+
+    assert audit_events == []
 
 
 def test_agents_cannot_share_a_token(upstreams, monkeypatch):
