@@ -2,7 +2,7 @@ import pytest
 from mcp import StdioServerParameters
 from pydantic import ValidationError
 
-from mcp_warden.config import Config, load
+from mcp_warden.config import Agent, Config, load
 
 
 def test_loads_stdio_and_http_upstreams(tmp_path):
@@ -15,6 +15,11 @@ upstreams:
     args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
   search:
     url: http://localhost:9000/mcp
+agents:
+  support-bot:
+    token_env: SUPPORT_BOT_TOKEN
+    allow: ["search/*", "files/read_*"]
+    deny: ["files/read_secrets"]
 """
     )
 
@@ -24,6 +29,7 @@ upstreams:
         command="npx", args=["-y", "@modelcontextprotocol/server-filesystem", "."]
     )
     assert cfg.upstreams["search"].target() == "http://localhost:9000/mcp"
+    assert cfg.agents["support-bot"].allow == ["search/*", "files/read_*"]
 
 
 @pytest.mark.parametrize(
@@ -37,10 +43,48 @@ upstreams:
 )
 def test_rejects_invalid_upstream(upstream):
     with pytest.raises(ValidationError):
-        Config.model_validate({"upstreams": {"files": upstream}})
+        Config.model_validate({"upstreams": {"files": upstream}, "agents": {}})
 
 
 @pytest.mark.parametrize("name", ["my_files", "a__b", "Files", "-files", ""])
 def test_rejects_upstream_name_that_is_not_prefix_safe(name):
     with pytest.raises(ValidationError):
-        Config.model_validate({"upstreams": {name: {"url": "http://localhost:9000/mcp"}}})
+        Config.model_validate(
+            {"upstreams": {name: {"url": "http://localhost:9000/mcp"}}, "agents": {}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("upstream", "tool", "permitted"),
+    [
+        ("search", "web", True),
+        ("files", "read_file", True),
+        ("files", "write_file", False),
+        ("files", "read_secrets", False),
+        ("other", "read_file", False),
+    ],
+)
+def test_agent_rules(upstream, tool, permitted):
+    agent = Agent(
+        token_env="TOKEN", allow=["search/*", "files/read_*"], deny=["files/read_secrets"]
+    )
+
+    assert agent.permits(upstream, tool) is permitted
+
+
+def test_agent_with_no_rules_is_permitted_nothing():
+    assert not Agent(token_env="TOKEN").permits("files", "read_file")
+
+
+def test_deny_beats_allow():
+    agent = Agent(token_env="TOKEN", allow=["*"], deny=["files/*"])
+
+    assert agent.permits("search", "web")
+    assert not agent.permits("files", "read_file")
+
+
+def test_agent_token_must_be_set_in_the_environment(monkeypatch):
+    monkeypatch.delenv("TOKEN", raising=False)
+
+    with pytest.raises(ValueError, match="TOKEN is not set"):
+        Agent(token_env="TOKEN").token()

@@ -2,3 +2,13 @@ upstreams:
   notes:
     command: python
     args: [examples/notes_server.py]
+
+agents:
+  # Can read notes but never delete them.
+  assistant:
+    token_env: ASSISTANT_TOKEN
+    allow: ["notes/*"]
+    deny: ["notes/delete_note"]
+  admin:
+    token_env: ADMIN_TOKEN
+    allow: ["*"]

@@ -1,6 +1,8 @@
 """Gateway configuration, loaded from a YAML file."""
 
+import os
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Self
 
@@ -39,8 +41,34 @@ class Upstream(_Strict):
         return StdioServerParameters(command=self.command, args=self.args, env=self.env)
 
 
+class Agent(_Strict):
+    """A caller of the gateway and the tools it may use.
+
+    Rules are glob patterns over "<upstream>/<tool>". Nothing is allowed by default,
+    and a deny match always beats an allow match.
+    """
+
+    token_env: str
+    allow: list[str] = []
+    deny: list[str] = []
+
+    def permits(self, upstream: str, tool: str) -> bool:
+        subject = f"{upstream}/{tool}"
+        if any(fnmatchcase(subject, pattern) for pattern in self.deny):
+            return False
+        return any(fnmatchcase(subject, pattern) for pattern in self.allow)
+
+    def token(self) -> str:
+        """The bearer token this agent authenticates with, read from the environment."""
+        token = os.environ.get(self.token_env)
+        if not token:
+            raise ValueError(f"environment variable {self.token_env} is not set")
+        return token
+
+
 class Config(_Strict):
     upstreams: dict[str, Upstream]
+    agents: dict[str, Agent]
 
     @field_validator("upstreams")
     @classmethod
