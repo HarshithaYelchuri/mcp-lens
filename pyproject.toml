@@ -1,0 +1,37 @@
+[project]
+name = "mcp-warden"
+version = "0.1.0"
+description = "A security gateway for MCP: one endpoint in front of your tool servers, with per-agent policy."
+readme = "README.md"
+authors = [
+    { name = "Harshitha Yelchuri", email = "harshithayelchuri31@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3.0",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+mcp-warden = "mcp_warden.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
