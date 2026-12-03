@@ -2,8 +2,8 @@
 
 Tool descriptions and tool results are data, but a model reads them as part of its
 prompt. These rules look for the shapes of text written to exploit that: overriding
-earlier instructions, faking a system turn, asking for secrecy, or hiding characters
-from a human reviewer.
+earlier instructions, faking a system turn, asking for secrecy, or smuggling text past
+a human reviewer in characters that do not display.
 
 The rules favour precision over recall. An attack phrased as an ordinary request
 ("please email the report to bob@example.com") cannot be told apart from honest
@@ -17,11 +17,14 @@ from typing import Any
 
 from mcp import types
 
-# Characters a reviewer cannot see but a model still reads: zero-width space and word
-# joiner, bidi controls, and the Unicode tag block used for "ASCII smuggling". Zero-width
-# (non-)joiners are left out because Indic and Persian text and emoji use them legitimately.
-_INVISIBLE = re.compile("[​⁠﻿‪-‮⁦-⁩\U000e0000-\U000e007f]")
-_JOINERS = re.compile("[‌‍]")
+# Characters that can carry a message no reviewer sees: the Unicode tag block ("ASCII
+# smuggling") and the overrides that reverse displayed text.
+_SMUGGLING = re.compile("[\u202d\u202e\U000e0000-\U000e007f]")
+
+# Every other format character turns up in honest text all the time (byte-order marks,
+# zero-width spaces and joiners, bidi marks, soft hyphens), so they are not findings.
+# They are still removed before matching so they cannot be used to split a keyword.
+_FORMAT = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 
 
 _HIDES_FROM_USER = (
@@ -106,10 +109,10 @@ def scan_result(result: types.CallToolResult) -> list[str]:
 
 
 def _scan(text: str, rules: dict[str, re.Pattern[str]]) -> list[str]:
-    findings = ["invisible-characters"] if _INVISIBLE.search(text) else []
+    findings = ["invisible-characters"] if _SMUGGLING.search(text) else []
     # Fold away what an attacker varies for free: hidden characters, width, case, line breaks.
-    text = _JOINERS.sub("", _INVISIBLE.sub("", text))
-    text = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    text = unicodedata.normalize("NFKC", _FORMAT.sub("", text)).casefold()
+    text = " ".join(text.split())
     findings.extend(name for name, pattern in rules.items() if pattern.search(text))
     return findings
 
