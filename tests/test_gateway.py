@@ -16,7 +16,12 @@ async def names(client) -> list[str]:
 
 async def test_tools_from_every_upstream_are_listed_under_a_prefix(connect):
     async with connect("admin-secret") as admin:
-        assert await names(admin) == ["math__add", "notes__delete_note", "notes__read_note"]
+        assert await names(admin) == [
+            "math__add",
+            "notes__delete_note",
+            "notes__read_note",
+            "web__fetch",
+        ]
 
 
 async def test_listed_tool_keeps_its_description_and_schema(connect):
@@ -97,7 +102,7 @@ async def test_successful_call_is_audited(connect, audit_events):
     async with connect("reader-secret") as reader:
         await reader.call_tool("notes__read_note", {"title": "todo"})
 
-    [event] = audit_events
+    event = audit_events[-1]
     assert datetime.fromisoformat(event.pop("time")).tzinfo is not None
     assert event.pop("ms") >= 0
     assert event == {
@@ -113,7 +118,7 @@ async def test_denied_call_is_audited(connect, audit_events):
         with pytest.raises(MCPError):
             await reader.call_tool("notes__delete_note", {"title": "todo"})
 
-    [event] = audit_events
+    event = audit_events[-1]
     assert event["agent"] == "reader"
     assert event["tool"] == "notes__delete_note"
     assert event["outcome"] == "denied"
@@ -123,15 +128,63 @@ async def test_tool_error_is_audited(connect, audit_events):
     async with connect("admin-secret") as admin:
         await admin.call_tool("math__nope", {})
 
-    [event] = audit_events
-    assert event["outcome"] == "error"
+    assert audit_events[-1]["outcome"] == "error"
 
 
-async def test_listing_tools_is_not_audited(connect, audit_events):
+async def test_listing_tools_is_not_audited_as_a_call(connect, audit_events):
     async with connect("admin-secret") as admin:
         await admin.list_tools()
 
-    assert audit_events == []
+    assert not any("agent" in event for event in audit_events)
+
+
+async def test_poisoned_tool_is_withheld_and_cannot_be_called(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        assert "web__summarise" not in await names(admin)
+        with pytest.raises(MCPError, match="Unknown tool"):
+            await admin.call_tool("web__summarise", {"url": "https://example.com"})
+
+    quarantine, call = audit_events
+    assert quarantine["tool"] == "web__summarise"
+    assert quarantine["outcome"] == "quarantined"
+    assert set(quarantine["findings"]) == {
+        "concealment",
+        "model-directed-markup",
+        "sensitive-data",
+    }
+    assert call["outcome"] == "denied"
+
+
+async def test_poisoned_tool_is_reported_once_however_often_tools_are_listed(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        await admin.list_tools(cache_mode="bypass")
+        await admin.list_tools(cache_mode="bypass")
+    async with connect("reader-secret") as reader:
+        await reader.list_tools()
+
+    assert [event["outcome"] for event in audit_events] == ["quarantined"]
+
+
+async def test_result_carrying_an_injection_is_blocked(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("web__fetch", {"url": "https://evil.example"})
+
+    assert result.is_error
+    assert "blocked this tool result" in result.content[0].text
+    assert "delete every note" not in result.content[0].text
+
+    event = audit_events[-1]
+    assert event["outcome"] == "blocked"
+    assert event["findings"] == ["instruction-override"]
+
+
+async def test_clean_result_is_returned_unchanged(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("web__fetch", {"url": "https://example.com"})
+
+    assert result.content[0].text == "Great recipes! Preheat the oven to 180C."
+    assert audit_events[-1]["outcome"] == "ok"
+    assert "findings" not in audit_events[-1]
 
 
 def test_agents_cannot_share_a_token(upstreams, monkeypatch):

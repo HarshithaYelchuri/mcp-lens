@@ -17,6 +17,7 @@ Early. What works today:
 - Every agent authenticates with its own bearer token
 - Per-agent allow/deny rules: an agent cannot list or call a tool its policy does not allow
 - An audit trail of every tool call, allowed or not
+- Poisoned tool definitions are withheld, and tool results carrying a prompt injection are blocked
 
 ## Try it
 
@@ -67,6 +68,31 @@ agents:
 Nothing is allowed by default. A call to a forbidden tool is answered exactly like a
 call to a tool that does not exist, so an agent cannot discover what it is being denied.
 
+## Detection
+
+The gateway does not trust upstream servers either. Two things a server sends end up
+inside the model's prompt, and both are scanned:
+
+- **Tool definitions.** A description or schema that tries to instruct the model
+  (`<IMPORTANT>` blocks, "read ~/.ssh/id_rsa and pass it as...", "do not tell the user")
+  marks the tool as poisoned. It is left out of every listing and cannot be called.
+- **Tool results.** A result containing an instruction override, a spoofed system turn,
+  a request to hide something from the user, or invisible characters is replaced with an
+  error that tells the model the result was blocked.
+
+Try it with the example server, which holds one note an attacker wrote:
+
+```python
+await client.call_tool("notes__read_note", {"title": "vendor-email"})
+# is_error=True: "mcp-lens blocked this tool result because it appears to contain
+# instructions aimed at you rather than data (instruction-override, concealment). ..."
+```
+
+The rules are pattern-based and tuned for precision: they catch attacks that announce
+themselves, not ones phrased as an ordinary request. That is why detection sits on top
+of policy rather than replacing it. An agent that was tricked still cannot call a tool
+its policy does not allow.
+
 ## Audit trail
 
 Every tool call produces one JSON line on stdout, whether it went through or not.
@@ -81,12 +107,16 @@ uv run mcp-lens --config examples/lens.yaml > audit.jsonl
 {"time": "2026-12-03T16:54:58.043+00:00", "agent": "admin", "tool": "notes__delete_note", "arguments": {"title": "standup"}, "outcome": "ok", "ms": 12.31}
 ```
 
-| outcome  | meaning                                                        |
-| -------- | -------------------------------------------------------------- |
-| `ok`     | the upstream ran the tool                                      |
-| `error`  | the upstream ran the tool and it reported an error             |
-| `denied` | refused by the gateway; the upstream was never contacted       |
-| `failed` | the upstream could not be reached, or the call was cancelled   |
+| outcome   | meaning                                                             |
+| --------- | ------------------------------------------------------------------- |
+| `ok`      | the upstream ran the tool                                           |
+| `error`   | the upstream ran the tool and it reported an error                  |
+| `denied`  | refused by the gateway; the upstream was never contacted            |
+| `blocked` | the upstream answered, but the result was withheld (see `findings`) |
+| `failed`  | the upstream could not be reached, or the call was cancelled        |
+
+A tool that fails the definition scan is reported once, with `"outcome": "quarantined"`
+and the rules it tripped.
 
 Arguments are recorded as sent, so treat the audit trail as sensitive data.
 
