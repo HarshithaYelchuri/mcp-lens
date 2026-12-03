@@ -1,80 +1,102 @@
+import httpx2
 import pytest
-from mcp import Client, MCPError
-from mcp.server.mcpserver import MCPServer
+from mcp import MCPError
 
-from mcp_warden.gateway import build_server
+from mcp_warden.config import Agent
+from mcp_warden.gateway import build_app
 
 pytestmark = pytest.mark.anyio
 
 
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
+async def names(client) -> list[str]:
+    return sorted(tool.name for tool in (await client.list_tools()).tools)
 
 
-@pytest.fixture
-def upstreams() -> dict[str, MCPServer]:
-    math = MCPServer("math")
-
-    @math.tool()
-    def add(a: int, b: int) -> int:
-        """Add two numbers."""
-        return a + b
-
-    notes = MCPServer("notes")
-
-    @notes.tool()
-    def read_note(title: str) -> str:
-        """Read a note by title."""
-        return f"contents of {title}"
-
-    @notes.tool()
-    def delete_note(title: str) -> str:
-        """Delete a note by title."""
-        return f"deleted {title}"
-
-    return {"math": math, "notes": notes}
+async def test_tools_from_every_upstream_are_listed_under_a_prefix(connect):
+    async with connect("admin-secret") as admin:
+        assert await names(admin) == ["math__add", "notes__delete_note", "notes__read_note"]
 
 
-@pytest.fixture
-async def agent(upstreams):
-    async with Client(build_server(upstreams)) as client:
-        yield client
+async def test_listed_tool_keeps_its_description_and_schema(connect):
+    async with connect("admin-secret") as admin:
+        listed = await admin.list_tools()
 
-
-async def test_tools_from_every_upstream_are_listed_under_a_prefix(agent):
-    listed = await agent.list_tools()
-
-    assert sorted(tool.name for tool in listed.tools) == [
-        "math__add",
-        "notes__delete_note",
-        "notes__read_note",
-    ]
-
-
-async def test_listed_tool_keeps_its_description_and_schema(agent):
-    listed = await agent.list_tools()
     add = next(tool for tool in listed.tools if tool.name == "math__add")
-
     assert add.description == "Add two numbers."
     assert set(add.input_schema["properties"]) == {"a", "b"}
 
 
-async def test_call_is_routed_to_the_owning_upstream(agent):
-    result = await agent.call_tool("notes__read_note", {"title": "todo"})
+async def test_call_is_routed_to_the_owning_upstream(connect):
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("notes__read_note", {"title": "todo"})
 
     assert not result.is_error
     assert result.content[0].text == "contents of todo"
 
 
 @pytest.mark.parametrize("name", ["nope__add", "add", "math__"])
-async def test_name_that_maps_to_no_upstream_is_rejected(agent, name):
-    with pytest.raises(MCPError, match="Unknown tool"):
-        await agent.call_tool(name, {})
+async def test_name_that_maps_to_no_upstream_is_rejected(connect, name):
+    async with connect("admin-secret") as admin:
+        with pytest.raises(MCPError, match="Unknown tool"):
+            await admin.call_tool(name, {})
 
 
-async def test_upstream_error_is_passed_through(agent):
-    result = await agent.call_tool("math__nope", {})
+async def test_upstream_error_is_passed_through(connect):
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("math__nope", {})
 
     assert result.is_error
     assert "Unknown tool: nope" in result.content[0].text
+
+
+async def test_agent_only_sees_tools_its_policy_allows(connect):
+    async with connect("reader-secret") as reader:
+        assert await names(reader) == ["notes__read_note"]
+
+
+async def test_agent_can_call_an_allowed_tool(connect):
+    async with connect("reader-secret") as reader:
+        result = await reader.call_tool("notes__read_note", {"title": "todo"})
+
+    assert result.content[0].text == "contents of todo"
+
+
+@pytest.mark.parametrize(
+    ("real", "invented"),
+    [("notes__delete_note", "notes__delete_nothing"), ("math__add", "math__nothing")],
+)
+async def test_forbidden_call_does_not_reveal_whether_the_tool_exists(connect, real, invented):
+    async with connect("reader-secret") as reader:
+        with pytest.raises(MCPError) as for_real:
+            await reader.call_tool(real, {})
+        with pytest.raises(MCPError) as for_invented:
+            await reader.call_tool(invented, {})
+
+    assert for_real.value.code == for_invented.value.code
+    assert for_real.value.message == f"Unknown tool: {real}"
+    assert for_invented.value.message == f"Unknown tool: {invented}"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic admin-secret"}],
+    ids=["no token", "wrong token", "wrong scheme"],
+)
+async def test_request_without_a_valid_token_is_refused(gateway_url, headers):
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    async with httpx2.AsyncClient(headers=headers) as http:
+        response = await http.post(gateway_url, json=request)
+
+    assert response.status_code == 401
+
+
+def test_agents_cannot_share_a_token(upstreams, monkeypatch):
+    monkeypatch.setenv("SHARED_TOKEN", "same")
+    agents = {
+        "one": Agent(token_env="SHARED_TOKEN"),
+        "two": Agent(token_env="SHARED_TOKEN"),
+    }
+
+    with pytest.raises(ValueError, match="share the same token"):
+        build_app(upstreams, agents)

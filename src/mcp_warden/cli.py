@@ -4,7 +4,7 @@ from pathlib import Path
 import uvicorn
 
 from mcp_warden import config
-from mcp_warden.gateway import build_server
+from mcp_warden.gateway import build_app
 
 
 def main() -> None:
@@ -14,6 +14,11 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
-    cfg = config.load(args.config)
-    server = build_server({name: upstream.target() for name, upstream in cfg.upstreams.items()})
-    uvicorn.run(server.streamable_http_app(host=args.host), host=args.host, port=args.port)
+    try:
+        cfg = config.load(args.config)
+        targets = {name: upstream.target() for name, upstream in cfg.upstreams.items()}
+        app = build_app(targets, cfg.agents, host=args.host)
+    except (OSError, ValueError) as error:
+        parser.error(f"{args.config}: {error}")
+
+    uvicorn.run(app, host=args.host, port=args.port)
