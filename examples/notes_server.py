@@ -1,6 +1,6 @@
 """A small MCP server to put behind the gateway while trying it out.
 
-uv run mcp-warden --config examples/warden.yaml
+uv run mcp-lens --config examples/lens.yaml
 """
 
 from mcp.server.mcpserver import MCPServer

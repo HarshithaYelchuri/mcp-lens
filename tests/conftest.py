@@ -9,8 +9,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import MCPServer
 
-from mcp_warden.config import Agent
-from mcp_warden.gateway import build_app
+from mcp_lens.config import Agent
+from mcp_lens.gateway import build_app
 
 
 @pytest.fixture

@@ -1,11 +1,11 @@
-# mcp-warden
+# mcp-lens
 
 A security gateway for the [Model Context Protocol](https://modelcontextprotocol.io).
 Agents connect to one endpoint; the gateway connects to your real MCP servers and
 decides what gets through.
 
 ```
-agent ──HTTP──▶ mcp-warden ──stdio/HTTP──▶ MCP servers
+agent ──HTTP──▶ mcp-lens ──stdio/HTTP──▶ MCP servers
 ```
 
 ## Status
@@ -23,7 +23,7 @@ Early. What works today:
 ```sh
 uv sync
 export ASSISTANT_TOKEN=$(openssl rand -hex 32) ADMIN_TOKEN=$(openssl rand -hex 32)
-uv run mcp-warden --config examples/warden.yaml
+uv run mcp-lens --config examples/lens.yaml
 ```
 
 The gateway is now serving the example notes server at `http://127.0.0.1:8080/mcp`.
@@ -73,7 +73,7 @@ Every tool call produces one JSON line on stdout, whether it went through or not
 Server logs go to stderr, so stdout can be piped straight into a file or a log shipper.
 
 ```sh
-uv run mcp-warden --config examples/warden.yaml > audit.jsonl
+uv run mcp-lens --config examples/lens.yaml > audit.jsonl
 ```
 
 ```json

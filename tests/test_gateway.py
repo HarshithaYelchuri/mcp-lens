@@ -4,8 +4,8 @@ import httpx2
 import pytest
 from mcp import MCPError
 
-from mcp_warden.config import Agent
-from mcp_warden.gateway import build_app
+from mcp_lens.config import Agent
+from mcp_lens.gateway import build_app
 
 pytestmark = pytest.mark.anyio
 

@@ -25,7 +25,7 @@ from mcp_types import INVALID_PARAMS, INVALID_REQUEST
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 
-from mcp_warden.config import Agent
+from mcp_lens.config import Agent
 
 # Double underscore rather than "." or "/": LLM APIs restrict tool names to [A-Za-z0-9_-].
 SEPARATOR = "__"
@@ -137,7 +137,7 @@ def _build_server(
             audit(event | {"outcome": outcome, "ms": elapsed_ms})
 
     return Server(
-        "mcp-warden",
+        "mcp-lens",
         lifespan=lifespan,
         on_list_tools=list_tools,
         on_call_tool=call_tool,

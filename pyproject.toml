@@ -1,5 +1,5 @@
 [project]
-name = "mcp-warden"
+name = "mcp-lens"
 version = "0.1.0"
 description = "A security gateway for MCP: one endpoint in front of your tool servers, with per-agent policy."
 readme = "README.md"
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-mcp-warden = "mcp_warden.cli:main"
+mcp-lens = "mcp_lens.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]

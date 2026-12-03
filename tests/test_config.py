@@ -2,11 +2,11 @@ import pytest
 from mcp import StdioServerParameters
 from pydantic import ValidationError
 
-from mcp_warden.config import Agent, Config, load
+from mcp_lens.config import Agent, Config, load
 
 
 def test_loads_stdio_and_http_upstreams(tmp_path):
-    path = tmp_path / "warden.yaml"
+    path = tmp_path / "lens.yaml"
     path.write_text(
         """
 upstreams:

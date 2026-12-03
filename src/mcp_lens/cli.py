@@ -3,13 +3,13 @@ from pathlib import Path
 
 import uvicorn
 
-from mcp_warden import config
-from mcp_warden.gateway import build_app
+from mcp_lens import config
+from mcp_lens.gateway import build_app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="mcp-warden", description="Run the MCP security gateway.")
-    parser.add_argument("-c", "--config", type=Path, default=Path("warden.yaml"))
+    parser = argparse.ArgumentParser(prog="mcp-lens", description="Run the MCP security gateway.")
+    parser.add_argument("-c", "--config", type=Path, default=Path("lens.yaml"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
