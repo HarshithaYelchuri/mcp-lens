@@ -1,0 +1,4 @@
+upstreams:
+  notes:
+    command: python
+    args: [examples/notes_server.py]
