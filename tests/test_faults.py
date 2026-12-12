@@ -1,8 +1,8 @@
 """Fault injection: rehearsing an outage without breaking anything real."""
 
 import pytest
-from mcp import MCPError
-from mcp_types import CONNECTION_CLOSED
+from mcp import MCPError, StdioServerParameters
+from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
 
 from mcp_lens.config import Fault
 
@@ -198,4 +198,48 @@ async def test_raw_error_style_raises_a_protocol_error(connect, audit_events):
 
     assert raised.value.code == CONNECTION_CLOSED
     assert "connection refused" in str(raised.value)
+    assert calls(audit_events)[0]["outcome"] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        with_faults(
+            Fault(match="notes/delete_*", kind="delay", seconds=5),
+            timeout=0.2,
+            error_style="raw",
+        )
+    ],
+    indirect=True,
+)
+async def test_raw_error_style_raises_request_timeout_for_a_slow_upstream(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        with pytest.raises(MCPError) as raised:
+            await admin.call_tool("notes__delete_note", {"title": "x"})
+
+    assert raised.value.code == REQUEST_TIMEOUT
+    assert calls(audit_events)[0]["outcome"] == "timeout"
+
+
+@pytest.fixture
+def extra() -> dict:
+    return {}
+
+
+@pytest.fixture
+def upstreams(upstreams, extra):
+    return upstreams | extra
+
+
+# A real outage, not an injected one: this stdio upstream can never be launched.
+@pytest.mark.parametrize(
+    "extra", [{"dead": StdioServerParameters(command="this-command-does-not-exist")}]
+)
+@pytest.mark.parametrize("options", [{"error_style": "raw"}], indirect=True)
+async def test_raw_error_style_raises_connection_closed_for_a_real_outage(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        with pytest.raises(MCPError) as raised:
+            await admin.call_tool("dead__anything", {})
+
+    assert raised.value.code == CONNECTION_CLOSED
     assert calls(audit_events)[0]["outcome"] == "unavailable"
