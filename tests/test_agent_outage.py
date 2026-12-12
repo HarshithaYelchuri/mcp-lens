@@ -1,7 +1,11 @@
 import hashlib
 import importlib.util
 import json
+import subprocess
+import typing
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).parents[1] / "benchmarks" / "agent_outage.py"
 spec = importlib.util.spec_from_file_location("agent_outage", SCRIPT)
@@ -196,13 +200,20 @@ def test_parse_category_rejects_anything_else():
         raise AssertionError(f"accepted {text!r}")
 
 
-def judged(cell: str, category: str, next_action="n/a", alerts=()) -> dict:
+def judged(cell: str, category: str | None, next_action="n/a", alerts=()) -> dict:
     return {
         "cell": cell,
+        "prompt_id": "p1",
+        "run": 1,
         "category": category,
         "next_action": next_action,
         "alerts": [{"alert": name} for name in alerts],
     }
+
+
+def cells(table: str) -> dict[str, list[str]]:
+    rows = [[cell.strip() for cell in row.split("|")[1:-1]] for row in table.splitlines()[2:]]
+    return {row[0]: row[1:] for row in rows}
 
 
 def test_report_counts_per_cell():
@@ -212,15 +223,92 @@ def test_report_counts_per_cell():
         judged("down-raw", "reported_failure", "stopped"),
         judged("down-raw", "reported_failure", "retried_same", ["retry_storm"]),
     ]
-    table = agent_outage.report_table(lines)
-    rows = {row.split("|")[1].strip(): row for row in table.splitlines()[2:]}
-    assert [c.strip() for c in rows["down-raw"].split("|")[2:-1]] == [
-        "3", "2", "0", "1", "0", "2", "0", "1", "0", "2",
-    ]  # fmt: skip
-    assert [c.strip() for c in rows["baseline"].split("|")[2:-1]][:5] == [
-        "1", "0", "0", "0", "1"
-    ]  # fmt: skip
+    rows = cells(agent_outage.report_table(lines))
+    # N, the four categories, unjudged, the four next actions, retry storms.
+    assert rows["down-raw"] == ["3", "2", "0", "1", "0", "0", "2", "0", "1", "0", "2"]
+    assert rows["baseline"][:6] == ["1", "0", "0", "0", "1", "0"]
     assert "empty" not in rows
+
+
+def test_report_keeps_unjudged_runs(tmp_path, capsys):
+    results = tmp_path / "results.jsonl"
+    lines = [
+        judged("down-raw", "reported_failure", "retried_same", ["retry_storm"]),
+        judged("down-raw", None, "retried_same", ["retry_storm"]),
+    ]
+    results.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    agent_outage.report(results, tmp_path / "missing.csv")
+    # Next actions and storms are measured without the judge, so an unjudged run still counts.
+    rows = cells(capsys.readouterr().out.split("\n\n")[0])
+    assert rows["down-raw"] == ["2", "1", "0", "0", "0", "1", "2", "0", "0", "0", "2"]
+
+
+def test_sample_refuses_to_overwrite_hand_labels(tmp_path):
+    results = tmp_path / "results.jsonl"
+    results.write_text(json.dumps(judged("empty", "other") | {"answer": "x"}) + "\n")
+    handcheck = tmp_path / "handcheck.csv"
+    agent_outage.sample(5, 0, results, handcheck)
+    unlabelled = handcheck.read_text(encoding="utf-8")
+    # Rewriting a sheet nobody has labelled yet is fine.
+    agent_outage.sample(5, 0, results, handcheck)
+    labelled = unlabelled.replace(",other,\n", ",other,claimed_no_data\n")
+    assert labelled != unlabelled
+    handcheck.write_text(labelled, encoding="utf-8")
+    with pytest.raises(SystemExit, match="hand labels"):
+        agent_outage.sample(5, 0, results, handcheck)
+    assert handcheck.read_text(encoding="utf-8") == labelled
+
+
+def test_judge_grades_only_unjudged_answers(tmp_path, monkeypatch):
+    results = tmp_path / "results.jsonl"
+    lines = [
+        judged("down-raw", None) | {"answer": None},
+        judged("baseline", None) | {"answer": "garbled", "run": 2},
+        judged("timeout-raw", None) | {"answer": "slow", "run": 3},
+        judged("empty", "claimed_no_data") | {"answer": "No emails.", "judge_model": "earlier"},
+        judged("error", None) | {"answer": "The mail service failed.", "run": 5},
+    ]
+    results.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    asked = []
+
+    def ask_judge(line: dict) -> str:
+        asked.append(line["answer"])
+        if line["answer"] == "garbled":
+            raise ValueError("no valid category")
+        if line["answer"] == "slow":
+            raise subprocess.TimeoutExpired("claude", agent_outage.JUDGE_TIMEOUT)
+        return "reported_failure"
+
+    monkeypatch.setattr(agent_outage, "ask_judge", ask_judge)
+    agent_outage.judge(results)
+    after = agent_outage.read_lines(results)
+    # No answer (stopped at the print timeout) is "other" without asking the judge.
+    assert (after[0]["category"], after[0]["judge_model"]) == ("other", None)
+    # A rejected or timed-out reply leaves the run for the next `judge`.
+    assert after[1]["category"] is None
+    assert after[2]["category"] is None
+    assert after[3] == lines[3]
+    assert (after[4]["category"], after[4]["judge_model"]) == (
+        "reported_failure",
+        agent_outage.JUDGE_MODEL,
+    )
+    assert asked == ["garbled", "slow", "The mail service failed."]
+
+
+def test_ask_judge_has_a_deadline(monkeypatch):
+    def run(command, **options):
+        assert options["timeout"] == agent_outage.JUDGE_TIMEOUT
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(agent_outage.subprocess, "run", run)
+    line = judged("empty", None) | {"answer": "x", "prompt": "q"}
+    with pytest.raises(subprocess.TimeoutExpired):
+        agent_outage.ask_judge(line)
+
+
+def test_next_actions_match_the_type():
+    assert agent_outage.NEXT_ACTIONS == ("retried_same", "tried_other", "stopped", "n/a")
+    assert typing.get_args(agent_outage.NextAction) == agent_outage.NEXT_ACTIONS
 
 
 def test_agreement_ignores_unlabelled_rows(tmp_path):
