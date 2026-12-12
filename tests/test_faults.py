@@ -75,15 +75,23 @@ async def test_delay_fault_shorter_than_deadline_forwards_the_call(connect, audi
 
 @pytest.mark.parametrize(
     "options",
-    [with_faults(Fault(match="notes/read_note", kind="delay", seconds=5), timeout=0.2)],
+    [with_faults(Fault(match="notes/delete_*", kind="delay", seconds=5), timeout=0.2)],
     indirect=True,
 )
-async def test_delay_fault_longer_than_deadline_times_out(connect, audit_events):
+async def test_delay_fault_longer_than_deadline_times_out(connect, upstreams, audit_events):
+    reached = []
+
+    @upstreams["notes"].tool()
+    def delete_spy() -> str:
+        reached.append(1)
+        return "reached"
+
     async with connect("admin-secret") as admin:
-        result = await admin.call_tool("notes__read_note", {"title": "x"})
+        result = await admin.call_tool("notes__delete_spy", {})
 
     assert result.is_error
     assert result.content[0].text == unavailable("notes", "timed out after 0.2 s")
+    assert reached == []
     event = calls(audit_events)[0]
     assert (event["outcome"], event["fault"]) == ("timeout", "delay")
     assert event["ms"] < 1000
