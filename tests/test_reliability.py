@@ -131,22 +131,34 @@ async def test_breaker_opens_after_three_consecutive_timeouts(connect, hang, aud
 
     assert elapsed < 0.05
     assert fourth.is_error
-    assert call_events(audit_events, "mail__search")[-1]["outcome"] == "unavailable"
+    last = call_events(audit_events, "mail__search")[-1]
+    assert last["outcome"] == "unavailable"
+    assert last["reason"] == "timed out after 0.2 s"
     assert mail_trail(audit_events)[:3] == ["timeout", "timeout", "timeout"]
     assert "down" in mail_trail(audit_events)
 
 
 async def test_calendar_and_crm_succeed_while_mail_hangs(connect, hang, audit_events):
     async with connect("admin-secret") as admin:
+        await admin.list_tools()  # the client lists once to validate results; not under test here
         hang.on = True
-        await time_out_mail(admin, 1)
-        calendar = await admin.call_tool("calendar__search", {})
-        crm = await admin.call_tool("crm__search", {})
+        async with anyio.create_task_group() as calls:
+            calls.start_soon(admin.call_tool, "mail__search", {})
+            await until(lambda: hang.waiting)
+            # Mail's call is still in flight, so these only pass if calls run side by side.
+            started = time.perf_counter()
+            calendar = await admin.call_tool("calendar__search", {})
+            crm = await admin.call_tool("crm__search", {})
+            elapsed = time.perf_counter() - started
 
+    assert elapsed < TIMEOUT
     assert calendar.content[0].text == "calendar found"
     assert crm.content[0].text == "crm found"
     assert call_events(audit_events, "calendar__search")[0]["outcome"] == "ok"
     assert call_events(audit_events, "crm__search")[0]["outcome"] == "ok"
+    mail = call_events(audit_events, "mail__search")[0]
+    assert mail["outcome"] == "timeout"
+    assert mail["reason"] == "timed out after 0.2 s"
 
 
 async def test_listing_returns_within_the_deadline_with_last_known_mail_tools(connect, hang):

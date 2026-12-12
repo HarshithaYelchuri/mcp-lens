@@ -8,8 +8,9 @@ A small circuit breaker sits in front of every connection. While an upstream is 
 calls fail at once for a cooldown instead of each waiting on a dead server. After that,
 the next caller alone triggers a reconnect, and concurrent callers fail rather than queue.
 
-Every request to an upstream has a deadline. A hung upstream costs a caller at most that long,
-and after a few timeouts in a row the breaker opens, just as it does for a lost connection.
+Every request to an upstream has a deadline (a half-open caller may wait up to the probe's
+deadline plus the call's), and after a few timeouts in a row the breaker opens, just as it does
+for a lost connection.
 """
 
 import math

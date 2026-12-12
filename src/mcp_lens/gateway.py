@@ -207,6 +207,7 @@ def _build_server(
             return result
         except Unavailable as error:
             outcome = "timeout" if error.timed_out else "unavailable"
+            event["reason"] = error.reason
             return unavailable_result(upstream, error.reason)
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
