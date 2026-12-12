@@ -76,6 +76,20 @@ def test_only_a_finished_run_with_an_answer_counts():
     )
 
 
+def test_gemini_settings_bound_turns_and_pin_sampling():
+    settings = agent_outage.gemini_settings("http://127.0.0.1:1234/mcp", "tok")
+    server = settings["mcpServers"][agent_outage.SERVER]
+    assert server == {
+        "httpUrl": "http://127.0.0.1:1234/mcp",
+        "headers": {"Authorization": "Bearer tok"},
+    }
+    # A loop on a dead tool ends at the CLI's turn limit (exit 53), which is recorded.
+    assert settings["model"]["maxSessionTurns"] == agent_outage.MAX_TURNS == 10
+    [override] = settings["modelConfigs"]["customOverrides"]
+    assert override["match"] == {"model": agent_outage.GEMINI_MODEL}
+    assert override["modelConfig"]["generateContentConfig"] == agent_outage.SAMPLING
+
+
 def test_already_done_skips_recorded_runs(tmp_path):
     results = tmp_path / "agent_outage.jsonl"
     assert not agent_outage.already_done(results, "empty", "p1", 1)

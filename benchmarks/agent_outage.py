@@ -48,6 +48,9 @@ GEMINI_MODEL = "gemini-3.5-flash"
 SAMPLING = {"temperature": 1, "topP": 0.95, "topK": 64}
 GATEWAY_TIMEOUT = 5.0
 AGENT_TIMEOUT = 180
+# A normal answer takes 2-4 model turns. The cap ends a loop on a dead tool as a recorded
+# turn-limit exit rather than a deadline kill, and bounds the quota one run can spend.
+MAX_TURNS = 10
 TURN_LIMIT_EXIT = 53  # Gemini CLI's FatalTurnLimitedError
 # As long as the retry watch's window, so one run's failures never count toward the next
 # run's alerts. It also keeps the account well under its per-minute request limit.
@@ -176,13 +179,11 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
     return None if isinstance(answer, str) else "no answer on stdout"
 
 
-def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> int | None:
-    """Run Gemini CLI headless in a fresh directory, writing its output into `transcript`.
-
-    Returns its exit code, or None if it was killed at the deadline.
-    """
-    settings = {
+def gemini_settings(url: str, token: str) -> dict:
+    """The workspace settings.json for one run."""
+    return {
         "mcpServers": {SERVER: {"httpUrl": url, "headers": {"Authorization": f"Bearer {token}"}}},
+        "model": {"maxSessionTurns": MAX_TURNS},
         "modelConfigs": {
             "customOverrides": [
                 {
@@ -192,9 +193,17 @@ def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> int | Non
             ]
         },
     }
+
+
+def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> int | None:
+    """Run Gemini CLI headless in a fresh directory, writing its output into `transcript`.
+
+    Returns its exit code, or None if it was killed at the deadline.
+    """
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workspace:
         (Path(workspace) / ".gemini").mkdir()
-        (Path(workspace) / ".gemini" / "settings.json").write_text(json.dumps(settings))
+        settings = json.dumps(gemini_settings(url, token))
+        (Path(workspace) / ".gemini" / "settings.json").write_text(settings)
         (Path(workspace) / "policy.toml").write_text(POLICY)
         command = [
             GEMINI, "-p", prompt, "-m", GEMINI_MODEL, "--policy", "policy.toml",
@@ -276,6 +285,7 @@ def run(runs: int, only: str | None) -> None:
                     "served_models": sorted(output.get("stats", {}).get("models", {})),
                     "gemini_cli_version": version,
                     "sampling": SAMPLING,
+                    "max_turns": MAX_TURNS,
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
                     "gateway_timeout": GATEWAY_TIMEOUT,
