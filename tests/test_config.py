@@ -2,7 +2,7 @@ import pytest
 from mcp import StdioServerParameters
 from pydantic import ValidationError
 
-from mcp_lens.config import Agent, Config, load
+from mcp_lens.config import Agent, Config, Fault, find_fault, load
 
 
 def test_loads_stdio_and_http_upstreams(tmp_path):
@@ -101,3 +101,38 @@ def test_upstream_timeout_must_be_positive(seconds):
                 "agents": {},
             }
         )
+
+
+def test_delay_fault_requires_seconds():
+    with pytest.raises(ValidationError, match="seconds"):
+        Fault(match="notes/*", kind="delay")
+    with pytest.raises(ValidationError, match="seconds"):
+        Fault(match="notes/*", kind="down", seconds=1)
+
+
+def test_error_fault_requires_message():
+    with pytest.raises(ValidationError, match="message"):
+        Fault(match="notes/*", kind="error")
+    with pytest.raises(ValidationError, match="message"):
+        Fault(match="notes/*", kind="empty", message="boom")
+
+
+def test_fault_kind_must_be_known():
+    with pytest.raises(ValidationError):
+        Fault(match="notes/*", kind="explode")
+
+
+def test_faults_default_to_none(tmp_path):
+    path = tmp_path / "lens.yaml"
+    path.write_text("upstreams:\n  a:\n    url: http://x/mcp\nagents: {}\n")
+
+    assert load(path).faults == []
+
+
+def test_first_matching_fault_wins():
+    first = Fault(match="notes/delete_*", kind="down")
+    second = Fault(match="notes/*", kind="empty")
+
+    assert find_fault([first, second], "notes", "delete_note") is first
+    assert find_fault([first, second], "notes", "read_note") is second
+    assert find_fault([first, second], "math", "add") is None

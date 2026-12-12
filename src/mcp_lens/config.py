@@ -2,9 +2,10 @@
 
 import os
 import re
+from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 import yaml
 from mcp import StdioServerParameters
@@ -68,9 +69,33 @@ class Agent(_Strict):
         return token
 
 
+class Fault(_Strict):
+    """A failure to inject into calls to matching tools, to rehearse an outage."""
+
+    match: str  # a glob over "<upstream>/<tool>", as in an agent's rules
+    kind: Literal["down", "delay", "error", "empty"]
+    seconds: PositiveFloat | None = None
+    message: str | None = None
+
+    @model_validator(mode="after")
+    def _has_what_its_kind_needs(self) -> Self:
+        if (self.kind == "delay") != (self.seconds is not None):
+            raise ValueError("'seconds' is required for, and only for, a delay fault")
+        if (self.kind == "error") != (self.message is not None):
+            raise ValueError("'message' is required for, and only for, an error fault")
+        return self
+
+
+def find_fault(faults: Sequence[Fault], upstream: str, tool: str) -> Fault | None:
+    """The first fault whose glob matches the tool."""
+    subject = f"{upstream}/{tool}"
+    return next((fault for fault in faults if fnmatchcase(subject, fault.match)), None)
+
+
 class Config(_Strict):
     upstreams: dict[str, Upstream]
     agents: dict[str, Agent]
+    faults: list[Fault] = []
 
     @field_validator("upstreams")
     @classmethod

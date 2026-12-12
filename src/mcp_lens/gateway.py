@@ -17,10 +17,10 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from mcp import MCPError, types
@@ -29,11 +29,11 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import ServerRequestContext
-from mcp_types import INVALID_PARAMS, INVALID_REQUEST
+from mcp_types import CONNECTION_CLOSED, INVALID_PARAMS, INVALID_REQUEST, REQUEST_TIMEOUT
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 
-from mcp_lens.config import Agent
+from mcp_lens.config import Agent, Fault, find_fault
 from mcp_lens.detect import scan_result, scan_tool
 from mcp_lens.upstreams import COOLDOWN, DEFAULT_TIMEOUT, Connection, Target, Unavailable
 
@@ -64,13 +64,19 @@ def build_app(
     timeout: float = DEFAULT_TIMEOUT,
     timeouts: Mapping[str, float] | None = None,
     cooldown: float = COOLDOWN,
+    faults: Sequence[Fault] = (),
+    error_style: Literal["explicit", "raw"] = "explicit",
 ) -> Starlette:
     """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth.
 
     `timeout` bounds every request to an upstream; `timeouts` overrides it per upstream.
+    `faults` are injected into matching calls, never into listings or the breaker. With
+    `error_style="raw"` an outage is raised as a protocol error instead of an explicit result.
     """
     deadlines = {name: (timeouts or {}).get(name, timeout) for name in targets}
-    return _build_server(targets, agents, audit, deadlines, cooldown).streamable_http_app(
+    return _build_server(
+        targets, agents, audit, deadlines, cooldown, faults, error_style
+    ).streamable_http_app(
         host=host,
         token_verifier=_AgentTokens(agents),
         # The SDK only enables bearer auth alongside OAuth settings. Tokens here are static,
@@ -103,6 +109,8 @@ def _build_server(
     audit: Audit,
     deadlines: Mapping[str, float],
     cooldown: float,
+    faults: Sequence[Fault],
+    error_style: str,
 ) -> Server[Upstreams]:
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
@@ -197,7 +205,23 @@ def _build_server(
 
         started = time.perf_counter()
         outcome = "failed"  # until the upstream answers; also covers a cancelled call
+        fault = find_fault(faults, upstream, tool)
+        if fault:
+            event["fault"] = fault.kind
         try:
+            if fault and fault.kind == "error":
+                outcome = "error"
+                return _text_error(fault.message or "")
+            if fault and fault.kind == "empty":
+                outcome = "ok"
+                return types.CallToolResult(content=[])
+            if fault and fault.kind == "down":
+                raise Unavailable("connection refused")
+            if fault and fault.kind == "delay":
+                deadline = deadlines[upstream]
+                await anyio.sleep(min(fault.seconds or 0, deadline))
+                if (fault.seconds or 0) >= deadline:
+                    raise Unavailable(f"timed out after {deadline:g} s", timed_out=True)
             result = await connection.call_tool(tool, params.arguments)
             if findings := scan_result(result):
                 outcome = "blocked"
@@ -208,6 +232,9 @@ def _build_server(
         except Unavailable as error:
             outcome = "timeout" if error.timed_out else "unavailable"
             event["reason"] = error.reason
+            if error_style == "raw":
+                code = REQUEST_TIMEOUT if error.timed_out else CONNECTION_CLOSED
+                raise MCPError(code, error.reason) from error
             return unavailable_result(upstream, error.reason)
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -233,6 +260,12 @@ def unavailable_result(upstream: str, reason: str) -> types.CallToolResult:
         "do not assume there is no data."
     )
     return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=text)])
+
+
+def _text_error(message: str) -> types.CallToolResult:
+    return types.CallToolResult(
+        is_error=True, content=[types.TextContent(type="text", text=message)]
+    )
 
 
 def _blocked(findings: list[str]) -> types.CallToolResult:

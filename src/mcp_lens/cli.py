@@ -22,7 +22,7 @@ def main() -> None:
             for name, upstream in cfg.upstreams.items()
             if upstream.timeout_seconds is not None
         }
-        app = build_app(targets, cfg.agents, host=args.host, timeouts=timeouts)
+        app = build_app(targets, cfg.agents, host=args.host, timeouts=timeouts, faults=cfg.faults)
     except (OSError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 
