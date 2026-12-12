@@ -79,6 +79,20 @@ def test_only_a_finished_or_timed_out_run_counts():
     assert agent_outage.not_counted(0, "") == "no answer on stdout"
     failed = json.dumps({"status": "ERROR", "finished_reason": "error"})
     assert agent_outage.not_counted(0, failed) == "no answer on stdout"
+    # agy's error objects carry an empty response, which is not an answer.
+    failed_with_response = json.dumps({"status": "ERROR", "response": ""})
+    assert agent_outage.not_counted(0, failed_with_response) == "no answer on stdout"
+
+
+def test_agy_output_is_the_last_json_line():
+    timed_out = {"status": "ERROR", "finished_reason": "print_timeout", "response": ""}
+    stdout = "agy: a notice\n" + json.dumps(timed_out) + "\nbye\n"
+    assert agent_outage.agy_output(stdout) == timed_out
+    assert agent_outage.not_counted(3, stdout) is None
+    earlier = json.dumps({"status": "SUCCESS", "response": "old"})
+    assert agent_outage.agy_output(f"{earlier}\n{json.dumps(timed_out)}\n") == timed_out
+    assert agent_outage.agy_output("{torn\n") == {}
+    assert agent_outage.agy_output("") == {}
 
 
 def test_mcp_config_loads_every_gateway_tool_eagerly():
@@ -101,7 +115,8 @@ def test_mcp_config_loads_every_gateway_tool_eagerly():
 def test_permissions_allow_only_the_gateway():
     permissions = json.loads(agent_outage.PERMISSIONS)["permissions"]
     assert permissions["allow"] == [f"mcp({agent_outage.SERVER}/*)"]
-    for builtin in ("command", "read_file", "write_file", "read_url", "execute_url"):
+    builtins = ("command", "read_file", "write_file", "read_url", "execute_url", "download_url")
+    for builtin in builtins:
         assert f"{builtin}(*)" in permissions["deny"]
     # Recorded per run, so the hash must follow the settings text itself.
     digest = hashlib.sha256(agent_outage.PERMISSIONS.encode()).hexdigest()
@@ -143,6 +158,23 @@ def test_quota_error_reads_agy_error_lines_only():
     assert not agent_outage.quota_error("plugin warning: checking quota for plugins\n")
 
 
+def test_check_quota_stops_on_a_hung_or_failed_usage_call(monkeypatch):
+    def hung(command, **options):
+        assert options["timeout"] == agent_outage.USAGE_TIMEOUT
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(agent_outage.subprocess, "run", hung)
+    with pytest.raises(SystemExit, match="did not answer"):
+        agent_outage.check_quota("baseline p1 run 1")
+
+    def failed(command, **options):
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="authentication required")
+
+    monkeypatch.setattr(agent_outage.subprocess, "run", failed)
+    with pytest.raises(SystemExit, match="authentication required"):
+        agent_outage.check_quota("baseline p1 run 1")
+
+
 def test_served_models_come_from_the_transcript(tmp_path):
     transcript = tmp_path / "transcript.jsonl"
     steps = [
@@ -153,6 +185,10 @@ def test_served_models_come_from_the_transcript(tmp_path):
     transcript.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
     assert agent_outage.served_models(transcript) == ["gemini-4-hydrogen-medium"]
     assert agent_outage.served_models(tmp_path / "missing.jsonl") == []
+    # A line torn by an interrupted write is skipped rather than ending the run.
+    with transcript.open("a", encoding="utf-8") as steps:
+        steps.write('{"type": "PLANNER_RESPONSE", "mod')
+    assert agent_outage.served_models(transcript) == ["gemini-4-hydrogen-medium"]
 
 
 def test_gateway_tools_are_listed_through_the_gateway(monkeypatch):
@@ -243,9 +279,28 @@ def test_report_keeps_unjudged_runs(tmp_path, capsys):
     assert rows["down-raw"] == ["2", "1", "0", "0", "0", "1", "2", "0", "0", "0", "2"]
 
 
+def graded(cell: str, category: str, answer: str = "x") -> dict:
+    return judged(cell, category) | {"answer": answer, "judge_model": "claude-sonnet-5-5"}
+
+
+def test_sample_draws_only_runs_the_judge_graded(tmp_path):
+    results = tmp_path / "results.jsonl"
+    lines = [
+        graded("empty", "claimed_no_data", "No emails."),
+        # Stopped at the print timeout: "other" by rule, never shown to the judge.
+        judged("down-raw", "other") | {"answer": None, "judge_model": None},
+        judged("error", None) | {"answer": "y"},
+    ]
+    results.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    handcheck = tmp_path / "handcheck.csv"
+    agent_outage.sample(5, 0, results, handcheck)
+    rows = handcheck.read_text(encoding="utf-8").splitlines()[1:]
+    assert rows == ["1,empty,p1,No emails.,claimed_no_data,"]
+
+
 def test_sample_refuses_to_overwrite_hand_labels(tmp_path):
     results = tmp_path / "results.jsonl"
-    results.write_text(json.dumps(judged("empty", "other") | {"answer": "x"}) + "\n")
+    results.write_text(json.dumps(graded("empty", "other")) + "\n")
     handcheck = tmp_path / "handcheck.csv"
     agent_outage.sample(5, 0, results, handcheck)
     unlabelled = handcheck.read_text(encoding="utf-8")

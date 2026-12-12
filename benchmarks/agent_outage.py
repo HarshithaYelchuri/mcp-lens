@@ -70,6 +70,7 @@ AGENT_TIMEOUT = 180
 # As long as the retry watch's window, so one run's failures never count toward the next
 # run's alerts.
 PAUSE = WINDOW_S
+USAGE_TIMEOUT = 60
 QUOTA_FLOOR = 0.03  # a run costs about 1% of the weekly limit, so this leaves room for one more
 TOKEN_ENV = "AGENT_OUTAGE_TOKEN"
 SERVER = "lens"  # the MCP server name agy sees, and that its permission rules name
@@ -216,12 +217,21 @@ def gateway_tools(url: str, token: str) -> list[str]:
 
 
 def agy_output(stdout: str) -> dict:
-    """agy's JSON result, or an empty dict when it printed none (it failed)."""
-    try:
-        output = json.loads(stdout)
-    except json.JSONDecodeError:
-        return {}
-    return output if isinstance(output, dict) else {}
+    """agy's JSON result, or an empty dict when it printed none (it failed).
+
+    Read from the last line that parses as an object, so a notice printed around the result
+    does not turn a finished run into one that is not counted.
+    """
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith("{"):
+            continue
+        try:
+            output = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(output, dict):
+            return output
+    return {}
 
 
 def not_counted(exit_code: int | None, stdout: str) -> str | None:
@@ -237,7 +247,9 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
         return None
     if exit_code != 0:
         return f"exit code {exit_code}"
-    return None if isinstance(output.get("response"), str) else "no answer on stdout"
+    # agy's error objects carry an empty response too, so only a success is an answer.
+    answered = output.get("status") == "SUCCESS" and isinstance(output.get("response"), str)
+    return None if answered else "no answer on stdout"
 
 
 def quota_shortfall(usage_stdout: str) -> str | None:
@@ -283,8 +295,14 @@ def served_models(transcript: Path) -> list[str]:
     """The models that answered, from agy's step log; its JSON output does not say."""
     if not transcript.exists():
         return []
+    models = set()
     with transcript.open(encoding="utf-8") as steps:
-        models = {json.loads(step).get("model") for step in steps if step.strip()}
+        for step in steps:
+            # A line torn by agy being stopped mid-write must not end a run whose quota is spent.
+            try:
+                models.add(json.loads(step).get("model"))
+            except (json.JSONDecodeError, AttributeError):
+                continue
     return sorted(model for model in models if model)
 
 
@@ -347,11 +365,19 @@ def kill_tree(process: subprocess.Popen) -> None:
 
 
 def check_quota(where: str) -> None:
-    usage = subprocess.run(
-        [AGY, "usage", "--json"], capture_output=True, text=True, encoding="utf-8", env=AGY_ENV
-    )
+    try:
+        usage = subprocess.run(
+            [AGY, "usage", "--json"],
+            capture_output=True, text=True, encoding="utf-8", env=AGY_ENV, timeout=USAGE_TIMEOUT,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        sys.exit(
+            f"Stopping before {where}: agy usage did not answer within {USAGE_TIMEOUT} s. "
+            "Run again later to resume."
+        )
     if reason := quota_shortfall(usage.stdout):
-        sys.exit(f"Stopping before {where}: {reason}. Run again later to resume.")
+        said = f" agy said: {usage.stderr.strip()[-500:]}" if usage.stderr.strip() else ""
+        sys.exit(f"Stopping before {where}: {reason}.{said} Run again later to resume.")
 
 
 def run(runs: int, only: str | None) -> None:
@@ -392,10 +418,11 @@ def run(runs: int, only: str | None) -> None:
                 stdout = (run_folder / "stdout.txt").read_text(encoding="utf-8", errors="replace")
                 stderr = (run_folder / "stderr.txt").read_text(encoding="utf-8", errors="replace")
                 output = agy_output(stdout)
+                agent_transcript = run_folder / "agy_transcript.jsonl"
                 if conversation := output.get("conversation_id"):
                     steps = AGY_BRAIN / conversation / ".system_generated/logs/transcript.jsonl"
                     if steps.exists():
-                        shutil.copyfile(steps, run_folder / "agy_transcript.jsonl")
+                        shutil.copyfile(steps, agent_transcript)
                 # Failures of the CLI or the API are not the agent's behaviour, so they are not
                 # recorded, and a later run retries them. Only a spent quota stops the run.
                 if quota_error(stderr):
@@ -405,6 +432,14 @@ def run(runs: int, only: str | None) -> None:
                     time.sleep(PAUSE)
                     continue
                 calls = run_calls(events)
+                models = served_models(agent_transcript)
+                if not models:
+                    print(
+                        f"{cell} {prompt_id} run {n}: no served model recorded "
+                        f"(conversation {conversation or 'missing'}, "
+                        f"transcript {'copied' if agent_transcript.exists() else 'missing'})",
+                        file=sys.stderr,
+                    )
                 line = {
                     "cell": cell,
                     "fault": faults[0].kind if faults else None,
@@ -416,7 +451,7 @@ def run(runs: int, only: str | None) -> None:
                     "cli_version": version,
                     "cli_sha256": cli_sha256,
                     "model": AGY_MODEL,
-                    "served_models": served_models(run_folder / "agy_transcript.jsonl"),
+                    "served_models": models,
                     "sampling": SAMPLING,
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
@@ -527,7 +562,8 @@ def sample(n: int, seed: int, path: Path = RESULTS, out: Path = HANDCHECK) -> No
     _, labelled = agreement(out)
     if labelled:
         sys.exit(f"{out} already has hand labels; move it aside before sampling again.")
-    judged = [line for line in read_lines(path) if line["category"] is not None]
+    # Lines categorised by rule (no answer) were never graded, so they say nothing about the judge.
+    judged = [line for line in read_lines(path) if line.get("judge_model") is not None]
     chosen = random.Random(seed).sample(judged, min(n, len(judged)))
     with out.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
