@@ -7,10 +7,15 @@ close a client; they read the current one, or ask the owner to reconnect.
 A small circuit breaker sits in front of every connection. While an upstream is down,
 calls fail at once for a cooldown instead of each waiting on a dead server. After that,
 the next caller alone triggers a reconnect, and concurrent callers fail rather than queue.
+
+Every request to an upstream has a deadline. A hung upstream costs a caller at most that long,
+and after a few timeouts in a row the breaker opens, just as it does for a lost connection.
 """
 
+import math
+import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import anyio
@@ -26,6 +31,8 @@ Target = StdioServerParameters | str | Server[Any] | MCPServer
 
 DEFAULT_TIMEOUT = 30.0
 COOLDOWN = 5.0
+# One slow answer is not an outage; this many in a row means the upstream is hung.
+TIMEOUTS_TO_OPEN = 3
 
 # What a lost connection raises, as opposed to an upstream that answered badly.
 _TRANSPORT_ERRORS = (
@@ -71,10 +78,14 @@ class Connection:
         self.last_error: str | None = None
         # When the upstream last answered anything, which proves it is alive.
         self.last_success: datetime | None = None
-        # When the state last changed or a reconnect last failed: the cooldown runs from here.
+        # When the state was first settled or last changed between up and down.
         self.last_change: datetime | None = None
         # The last listing that succeeded, served while the upstream cannot be asked.
         self.tools: list[types.Tool] = []
+        self.consecutive_timeouts = 0
+
+        # When the breaker last opened or a probe last failed: the cooldown runs from here.
+        self._opened_at: float | None = None
 
         self._client: Client | None = None
         self._broken = anyio.Event()
@@ -91,19 +102,25 @@ class Connection:
         """
         while True:
             self._broken = anyio.Event()
-            try:
-                async with Client(self.target, read_timeout_seconds=self.timeout) as client:
-                    self._client = client
-                    self._settle("up")
-                    task_status.started()
-                    task_status = anyio.TASK_STATUS_IGNORED
-                    await self._broken.wait()
-            except Exception as error:
-                # Closing a broken client can fail too; the failure that broke it is the reason.
-                if not self._broken.is_set():
-                    self._broken_reason = _describe(error)
-            finally:
-                self._client = None
+            # Connecting gets the same deadline as a call, so a hung handshake cannot stall the
+            # owner forever; once connected, the client lives until it is broken.
+            with anyio.CancelScope(deadline=anyio.current_time() + self.timeout) as connecting:
+                try:
+                    async with Client(self.target, read_timeout_seconds=self.timeout) as client:
+                        connecting.deadline = math.inf
+                        self._client = client
+                        self._settle("up")
+                        task_status.started()
+                        task_status = anyio.TASK_STATUS_IGNORED
+                        await self._broken.wait()
+                except Exception as error:
+                    # Closing a broken client can fail too; the failure that broke it is the reason.
+                    if not self._broken.is_set():
+                        self._broken_reason = _describe(error)
+                finally:
+                    self._client = None
+            if connecting.cancelled_caught:
+                self._broken_reason = self._timeout_reason()
             self._settle("down", self._broken_reason)
             task_status.started()
             task_status = anyio.TASK_STATUS_IGNORED
@@ -118,34 +135,36 @@ class Connection:
         except Unavailable:
             return self.tools
         try:
-            self.tools = await self._all_tools(client)
+            with anyio.move_on_after(self.timeout):
+                self.tools = await self._all_tools(client)
+                self._answered()
+                return self.tools
+            # Reached only when the deadline cut the listing short.
+            self._timed_out(client)
         except Exception as error:
-            if _is_transport_failure(error):
-                self._break(client, error)
-            return self.tools
-        self.last_success = datetime.now(UTC)
+            self._failed(client, error)
         return self.tools
 
     async def call_tool(self, name: str, arguments: dict | None) -> types.CallToolResult:
-        """Forward a call. Raises Unavailable if the upstream cannot be reached."""
+        """Forward a call. Raises Unavailable if the upstream cannot be reached in time."""
         client = await self._ready()
         try:
-            result = await client.call_tool(name, arguments)
+            result = await client.call_tool(name, arguments, read_timeout_seconds=self.timeout)
         except Exception as error:
-            if _is_transport_failure(error):
-                raise self._break(client, error) from error
+            if unavailable := self._failed(client, error):
+                raise unavailable from error
             # The upstream answered, with an error or a malformed result: it is alive, so the
             # agent sees a tool error rather than an outage.
-            result = types.CallToolResult(
+            return types.CallToolResult(
                 is_error=True, content=[types.TextContent(type="text", text=_describe(error))]
             )
-        self.last_success = datetime.now(UTC)
+        self._answered()
         return result
 
     async def _ready(self) -> Client:
         """The live client, after a reconnect if the breaker is half-open; else Unavailable."""
-        if self.state == "up" and self._client is not None:
-            return self._client
+        if client := self._live():
+            return client
         if self._cooling_down():
             raise Unavailable(self._why_down())
         try:
@@ -156,40 +175,78 @@ class Connection:
         try:
             self._settled = anyio.Event()
             self._reconnect.set()
-            with anyio.move_on_after(self.timeout):
+            with anyio.move_on_after(self.timeout) as waiting:
                 await self._settled.wait()
         finally:
             self._probe.release()
-        if self.state == "up" and self._client is not None:
-            return self._client
+        if waiting.cancelled_caught:
+            reason = self._timeout_reason()
+            self._open(reason)
+            raise Unavailable(reason, timed_out=True)
+        if client := self._live():
+            return client
         raise Unavailable(self._why_down())
 
+    def _live(self) -> Client | None:
+        # A client marked broken is being closed; callers fail now rather than on it.
+        return None if self._broken.is_set() else self._client
+
     def _cooling_down(self) -> bool:
-        return self.last_change is not None and (
-            datetime.now(UTC) - self.last_change < timedelta(seconds=self.cooldown)
-        )
+        return self._opened_at is not None and time.monotonic() - self._opened_at < self.cooldown
 
     def _why_down(self) -> str:
         return self.last_error or "not connected"
 
-    def _break(self, client: Client, error: Exception) -> Unavailable:
-        """Ask the owner task to drop the client, unless a newer one has replaced it."""
-        reason = _describe(error)
+    def _timeout_reason(self) -> str:
+        return f"timed out after {self.timeout:g} s"
+
+    def _open(self, reason: str) -> None:
+        """Fail calls at once, without contacting the upstream, until the cooldown passes."""
+        self.last_error = reason
+        self._opened_at = time.monotonic()
+
+    def _answered(self) -> None:
+        # Any answer, even an error, proves the upstream is alive.
+        self.last_success = datetime.now(UTC)
+        self.consecutive_timeouts = 0
+
+    def _failed(self, client: Client, error: Exception) -> Unavailable | None:
+        """Account for a failed request: Unavailable if the upstream was unreachable, else None."""
+        if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
+            return self._timed_out(client)
+        if _is_transport_failure(error):
+            reason = _describe(error)
+            self._break(client, reason)
+            return Unavailable(reason)
+        self._answered()
+        return None
+
+    def _timed_out(self, client: Client) -> Unavailable:
+        reason = self._timeout_reason()
+        self.consecutive_timeouts += 1
+        if self.consecutive_timeouts >= TIMEOUTS_TO_OPEN:
+            self._break(client, reason)
+        return Unavailable(reason, timed_out=True)
+
+    def _break(self, client: Client, reason: str) -> None:
+        """Open the breaker and have the owner drop the client, unless a newer one replaced it."""
         if client is self._client and not self._broken.is_set():
             self._broken_reason = reason
+            self._open(reason)
             self._broken.set()
-        return Unavailable(reason)
 
     def _settle(self, state: Literal["up", "down"], reason: str | None = None) -> None:
         # Before the first attempt there was no outage, so a first connect is not a change.
         previous = self.state if self.last_change is not None else "up"
         now = datetime.now(UTC)
+        if state != previous or self.last_change is None:
+            self.last_change = now
         self.state = state
-        self.last_change = now
         if state == "up":
             self.last_success = now
+            self.consecutive_timeouts = 0
         else:
-            self.last_error = reason
+            self._open(reason or "not connected")
         self._settled.set()
         if state != previous:
             self._on_change(self.name, state, reason)

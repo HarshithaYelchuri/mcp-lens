@@ -1,3 +1,4 @@
+import math
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -259,3 +260,49 @@ async def test_listing_after_cooldown_reconnects_a_recovered_upstream(flaky):
     assert [tool.name for tool in tools] == ["add"]
     assert connection.state == "up"
     assert changes == [("math", "down", "connection refused"), ("math", "up", None)]
+
+
+@pytest.mark.parametrize(
+    ("delay", "reason"),
+    [(0.0, "connection refused"), (0.5, "timed out after 0.1 s")],
+    ids=["refused", "hung"],
+)
+async def test_failed_half_open_probe_restarts_the_cooldown(flaky, delay, reason):
+    connection = Connection(
+        "math", math_server(), timeout=0.1, cooldown=0.3, on_change=lambda *_: None
+    )
+    async with anyio.create_task_group() as tasks:
+        await tasks.start(connection.run)
+        flaky.delay = delay
+        await anyio.sleep(0.35)
+        with pytest.raises(Unavailable) as probe:
+            await connection.call_tool("add", {"a": 1, "b": 2})
+
+        started = time.perf_counter()
+        with pytest.raises(Unavailable) as refused:
+            await connection.call_tool("add", {"a": 1, "b": 2})
+        elapsed = time.perf_counter() - started
+        tasks.cancel_scope.cancel()
+
+    assert elapsed < 0.05
+    assert flaky.attempts == 2  # the failed first connect, then the probe; no third
+    assert probe.value.reason == refused.value.reason == reason
+
+
+async def test_a_reconnect_that_never_finishes_is_abandoned_at_the_deadline(flaky):
+    connection = Connection(
+        "math", math_server(), timeout=0.1, cooldown=0.3, on_change=lambda *_: None
+    )
+    async with anyio.create_task_group() as tasks:
+        await tasks.start(connection.run)
+        flaky.reachable, flaky.delay = True, math.inf
+        await anyio.sleep(0.35)
+        with pytest.raises(Unavailable):
+            await connection.call_tool("add", {"a": 1, "b": 2})
+
+        flaky.delay = 0.0
+        await anyio.sleep(0.35)
+        result = await connection.call_tool("add", {"a": 1, "b": 2})
+        tasks.cancel_scope.cancel()
+
+    assert result.content[0].text == "3"

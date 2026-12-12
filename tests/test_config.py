@@ -88,3 +88,16 @@ def test_agent_token_must_be_set_in_the_environment(monkeypatch):
 
     with pytest.raises(ValueError, match="TOKEN is not set"):
         Agent(token_env="TOKEN").token()
+
+
+@pytest.mark.parametrize("seconds", [0, -1])
+def test_upstream_timeout_must_be_positive(seconds):
+    with pytest.raises(ValidationError, match="greater than 0"):
+        Config.model_validate(
+            {
+                "upstreams": {
+                    "files": {"url": "http://localhost:9000/mcp", "timeout_seconds": seconds}
+                },
+                "agents": {},
+            }
+        )

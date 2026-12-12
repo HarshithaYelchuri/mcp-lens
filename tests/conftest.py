@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import anyio
 import httpx2
@@ -74,9 +75,15 @@ def audit_events() -> list[dict]:
 
 
 @pytest.fixture
-async def gateway_url(upstreams, agents, audit_events) -> AsyncIterator[str]:
+def gateway_options() -> dict[str, Any]:
+    """Extra `build_app` keywords, for a test module that needs other timeouts."""
+    return {}
+
+
+@pytest.fixture
+async def gateway_url(upstreams, agents, audit_events, gateway_options) -> AsyncIterator[str]:
     """The gateway on a real socket, so requests go through the same auth stack as production."""
-    app = build_app(upstreams, agents, audit=audit_events.append)
+    app = build_app(upstreams, agents, audit=audit_events.append, **gateway_options)
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(server.serve)

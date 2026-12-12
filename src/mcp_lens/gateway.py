@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 
 from mcp_lens.config import Agent
 from mcp_lens.detect import scan_result, scan_tool
-from mcp_lens.upstreams import Connection, Target, Unavailable
+from mcp_lens.upstreams import COOLDOWN, DEFAULT_TIMEOUT, Connection, Target, Unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +61,16 @@ def build_app(
     *,
     audit: Audit = audit_to_stdout,
     host: str = "127.0.0.1",
+    timeout: float = DEFAULT_TIMEOUT,
+    timeouts: Mapping[str, float] | None = None,
+    cooldown: float = COOLDOWN,
 ) -> Starlette:
-    """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth."""
-    return _build_server(targets, agents, audit).streamable_http_app(
+    """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth.
+
+    `timeout` bounds every request to an upstream; `timeouts` overrides it per upstream.
+    """
+    deadlines = {name: (timeouts or {}).get(name, timeout) for name in targets}
+    return _build_server(targets, agents, audit, deadlines, cooldown).streamable_http_app(
         host=host,
         token_verifier=_AgentTokens(agents),
         # The SDK only enables bearer auth alongside OAuth settings. Tokens here are static,
@@ -91,12 +98,22 @@ def _digest(token: str) -> bytes:
 
 
 def _build_server(
-    targets: Mapping[str, Target], agents: Mapping[str, Agent], audit: Audit
+    targets: Mapping[str, Target],
+    agents: Mapping[str, Agent],
+    audit: Audit,
+    deadlines: Mapping[str, float],
+    cooldown: float,
 ) -> Server[Upstreams]:
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
         connections = {
-            name: Connection(name, target, on_change=upstream_changed)
+            name: Connection(
+                name,
+                target,
+                timeout=deadlines[name],
+                cooldown=cooldown,
+                on_change=upstream_changed,
+            )
             for name, target in targets.items()
         }
         async with anyio.create_task_group() as owners:
@@ -189,7 +206,7 @@ def _build_server(
             outcome = "error" if result.is_error else "ok"
             return result
         except Unavailable as error:
-            outcome = "unavailable"
+            outcome = "timeout" if error.timed_out else "unavailable"
             return unavailable_result(upstream, error.reason)
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)

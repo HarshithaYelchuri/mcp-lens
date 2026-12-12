@@ -17,7 +17,12 @@ def main() -> None:
     try:
         cfg = config.load(args.config)
         targets = {name: upstream.target() for name, upstream in cfg.upstreams.items()}
-        app = build_app(targets, cfg.agents, host=args.host)
+        timeouts = {
+            name: upstream.timeout_seconds
+            for name, upstream in cfg.upstreams.items()
+            if upstream.timeout_seconds is not None
+        }
+        app = build_app(targets, cfg.agents, host=args.host, timeouts=timeouts)
     except (OSError, ValueError) as error:
         parser.error(f"{args.config}: {error}")
 

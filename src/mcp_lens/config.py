@@ -8,7 +8,7 @@ from typing import Self
 
 import yaml
 from mcp import StdioServerParameters
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, PositiveFloat, field_validator, model_validator
 
 # Upstream names become tool-name prefixes, so they must be safe on both sides of the
 # separator: no underscores means "a__b" can only ever split one way.
@@ -27,6 +27,8 @@ class Upstream(_Strict):
     args: list[str] = []
     env: dict[str, str] | None = None
     url: str | None = None
+    # How long to wait for any answer from this upstream; the gateway default when unset.
+    timeout_seconds: PositiveFloat | None = None
 
     @model_validator(mode="after")
     def _exactly_one_transport(self) -> Self:
