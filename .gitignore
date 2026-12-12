@@ -11,3 +11,6 @@ wheels/
 
 # Downloaded benchmark data
 benchmarks/.cache/
+
+# Agent outage experiment transcripts
+benchmarks/runs/
