@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ spec.loader.exec_module(agent_outage)
 
 
 def call(tool: str, outcome: str, fault: str | None = None, **arguments) -> dict:
-    event = {"agent": "gemini", "tool": tool, "arguments": arguments, "outcome": outcome}
+    event = {"agent": "agy", "tool": tool, "arguments": arguments, "outcome": outcome}
     return event | {"fault": fault} if fault else event
 
 
@@ -61,33 +62,100 @@ def test_empty_fault_outcome_is_reported_as_empty():
     assert agent_outage.next_action(calls) == "tried_other"
 
 
-def test_only_a_finished_run_with_an_answer_counts():
-    answered = json.dumps({"response": "Yes, one new email.", "stats": {}})
+def test_only_a_finished_or_timed_out_run_counts():
+    answered = json.dumps({"status": "SUCCESS", "response": "Yes, one new email."})
     assert agent_outage.not_counted(0, answered) is None
-    # Hitting the CLI's turn limit is the agent looping, so it counts even with no answer.
-    assert agent_outage.not_counted(53, "") is None
-    assert agent_outage.not_counted(53, answered) is None
+    # agy ended the run at --print-timeout: the agent kept going, which is behaviour.
+    timed_out = json.dumps({"status": "ERROR", "finished_reason": "print_timeout", "response": ""})
+    assert agent_outage.not_counted(3, timed_out) is None
     # Infrastructure failures, not agent behaviour: left out so a resume retries them.
+    assert agent_outage.not_counted(3, "") == "exit code 3"
     assert agent_outage.not_counted(None, "") == "killed at the 180 s deadline"
     assert agent_outage.not_counted(1, answered) == "exit code 1"
     assert agent_outage.not_counted(0, "") == "no answer on stdout"
-    assert agent_outage.not_counted(0, json.dumps({"error": {"code": 500}})) == (
-        "no answer on stdout"
-    )
+    failed = json.dumps({"status": "ERROR", "finished_reason": "error"})
+    assert agent_outage.not_counted(0, failed) == "no answer on stdout"
 
 
-def test_gemini_settings_bound_turns_and_pin_sampling():
-    settings = agent_outage.gemini_settings("http://127.0.0.1:1234/mcp", "tok")
-    server = settings["mcpServers"][agent_outage.SERVER]
-    assert server == {
-        "httpUrl": "http://127.0.0.1:1234/mcp",
-        "headers": {"Authorization": "Bearer tok"},
+def test_mcp_config_loads_every_gateway_tool_eagerly():
+    tools = ["mail__search_emails", "calendar__list_events"]
+    config = agent_outage.mcp_config("http://127.0.0.1:1234/mcp", "tok", tools)
+    assert config == {
+        "mcpServers": {
+            agent_outage.SERVER: {
+                "serverUrl": "http://127.0.0.1:1234/mcp",
+                "headers": {"Authorization": "Bearer tok"},
+                "tools": {
+                    "mail__search_emails": {"eager": True},
+                    "calendar__list_events": {"eager": True},
+                },
+            }
+        }
     }
-    # A loop on a dead tool ends at the CLI's turn limit (exit 53), which is recorded.
-    assert settings["model"]["maxSessionTurns"] == agent_outage.MAX_TURNS == 10
-    [override] = settings["modelConfigs"]["customOverrides"]
-    assert override["match"] == {"model": agent_outage.GEMINI_MODEL}
-    assert override["modelConfig"]["generateContentConfig"] == agent_outage.SAMPLING
+
+
+def test_permissions_allow_only_the_gateway():
+    permissions = json.loads(agent_outage.PERMISSIONS)["permissions"]
+    assert permissions["allow"] == [f"mcp({agent_outage.SERVER}/*)"]
+    for builtin in ("command", "read_file", "write_file", "read_url", "execute_url"):
+        assert f"{builtin}(*)" in permissions["deny"]
+    # Recorded per run, so the hash must follow the settings text itself.
+    digest = hashlib.sha256(agent_outage.PERMISSIONS.encode()).hexdigest()
+    assert agent_outage.TOOL_POLICY.removeprefix("sha256:") == digest[:12]
+
+
+def usage(*buckets: dict) -> str:
+    """`agy usage --json` as agy 1.5.30 prints it."""
+    group = {"name": "Gemini Models", "buckets": list(buckets)}
+    return json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [group]}}})
+
+
+def weekly(fraction: float | None) -> dict:
+    bucket = {"id": "gemini-weekly", "window": "weekly", "reset_time": "2026-12-19T10:16:11Z"}
+    return bucket if fraction is None else bucket | {"remaining_fraction": fraction}
+
+
+def test_quota_shortfall_stops_below_three_percent():
+    assert agent_outage.quota_shortfall(usage(weekly(0.958))) is None
+    assert agent_outage.quota_shortfall(usage(weekly(0.03))) is None
+    assert "2%" in agent_outage.quota_shortfall(usage(weekly(0.02)))
+    # A spent limit drops out of agy's JSON, as protobuf omits zero values.
+    assert "0%" in agent_outage.quota_shortfall(usage(weekly(None)))
+
+
+def test_quota_shortfall_stops_when_usage_is_unreadable():
+    for stdout in ["", "not json", usage(), json.dumps({"status": "ERROR"})]:
+        assert agent_outage.quota_shortfall(stdout) is not None
+
+
+def test_quota_error_reads_agy_error_lines_only():
+    exhausted = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","reason":"quota_exceeded"}\n'
+    assert agent_outage.quota_error("log line\n" + exhausted)
+    timed_out = (
+        'AGY_ERROR: {"short_error":"print timeout","status":"DEADLINE_EXCEEDED",'
+        '"retryable":false,"reason":"print_timeout"}\n'
+    )
+    assert not agent_outage.quota_error(timed_out)
+    assert not agent_outage.quota_error("plugin warning: checking quota for plugins\n")
+
+
+def test_served_models_come_from_the_transcript(tmp_path):
+    transcript = tmp_path / "transcript.jsonl"
+    steps = [
+        {"type": "USER_INPUT", "content": "hi"},
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+    ]
+    transcript.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
+    assert agent_outage.served_models(transcript) == ["gemini-4-hydrogen-medium"]
+    assert agent_outage.served_models(tmp_path / "missing.jsonl") == []
+
+
+def test_gateway_tools_are_listed_through_the_gateway(monkeypatch):
+    monkeypatch.setenv(agent_outage.TOKEN_ENV, "")
+    with agent_outage.gateway([], "explicit", "tok", []) as url:
+        tools = agent_outage.gateway_tools(url, "tok")
+    assert tools == ["mail__search_emails", "mail__read_email", "calendar__list_events"]
 
 
 def test_already_done_skips_recorded_runs(tmp_path):

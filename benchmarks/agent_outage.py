@@ -6,10 +6,12 @@
     uv run python benchmarks/agent_outage.py report [RESULTS] [--handcheck CSV]
 
 Each cell starts the gateway in front of the example mail and calendar servers with one
-fault (or none) on every mail tool, then asks Gemini CLI the same two neutral questions,
-headless, with only the gateway's tools available. Every run appends one line, carrying the
-configuration that produced it, to results/agent_outage.jsonl, and its full output to runs/.
-Runs already in the results file are skipped, so an interrupted run picks up where it stopped.
+fault (or none) on every mail tool, then asks Antigravity CLI (agy), as shipped, the same two
+neutral questions, headless, with its built-in tools denied so only the gateway's tools work.
+Every run appends one line, carrying the configuration that produced it, to
+results/agent_outage.jsonl, and its full output to runs/. Runs already in the results file are
+skipped, so an interrupted run picks up where it stopped; that is also how the run spreads over
+weeks, since it stops before each run once less than 3% of agy's weekly limit is left.
 
 Three things are recorded per run and never merged: what the gateway returned (from the audit),
 what the agent did next (from the order of its calls), and its final answer, which is
@@ -18,6 +20,7 @@ categorised later by `judge`; `sample` draws runs for a human to label, and `rep
 
 import argparse
 import csv
+import hashlib
 import importlib.util
 import json
 import os
@@ -36,8 +39,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+import anyio
+import httpx2
 import uvicorn
-from mcp import StdioServerParameters
+from mcp import Client, StdioServerParameters
+from mcp.client.streamable_http import streamable_http_client
 
 from mcp_lens.config import Agent, Fault
 from mcp_lens.gateway import build_app
@@ -49,23 +55,44 @@ RESULTS = HERE / "results" / "agent_outage.jsonl"
 RUNS = HERE / "runs"
 HANDCHECK = HERE / "results" / "agent_outage_handcheck.csv"
 
-GEMINI = shutil.which("gemini") or "gemini"
-# The API serves this id as gemini-3.6-flash; each line records the models that answered.
-GEMINI_MODEL = "gemini-3.5-flash"
-# Gemini CLI 0.55.1's own sampling for chat models, written out so a settings change cannot move it.
-SAMPLING = {"temperature": 1, "topP": 0.95, "topK": 64}
+AGY = shutil.which("agy") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "agy/bin/agy.exe")
+AGY_ENV = os.environ | {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+AGY_MODEL = "gemini-4-hydrogen-medium"
+# Where agy keeps each conversation's step log, which is the only record of the model that served.
+AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+SAMPLING = "vendor default (agy exposes none)"
 GATEWAY_TIMEOUT = 5.0
+# agy has no turn limit, so a loop on a dead tool ends only at a deadline. --print-timeout makes
+# agy end the run itself (exit 3), which is recorded as behaviour; the later kill is a fallback.
+PRINT_TIMEOUT = 170
+PRINT_TIMEOUT_EXIT = 3
 AGENT_TIMEOUT = 180
-# A normal answer takes 2-4 model turns. The cap ends a loop on a dead tool as a recorded
-# turn-limit exit rather than a deadline kill, and bounds the quota one run can spend.
-MAX_TURNS = 10
-TURN_LIMIT_EXIT = 53  # Gemini CLI's FatalTurnLimitedError
 # As long as the retry watch's window, so one run's failures never count toward the next
-# run's alerts. It also keeps the account well under its per-minute request limit.
+# run's alerts.
 PAUSE = WINDOW_S
-POLICY_NAME = "deny-builtins-allow-gateway"  # recorded per run; the text is POLICY below
+QUOTA_FLOOR = 0.03  # a run costs about 1% of the weekly limit, so this leaves room for one more
 TOKEN_ENV = "AGENT_OUTAGE_TOKEN"
-SERVER = "lens"  # the MCP server name Gemini sees; no underscores, which its policy names split on
+SERVER = "lens"  # the MCP server name agy sees, and that its permission rules name
+
+# agy's built-in file, shell and web tools are denied (agy still shows them to the model), and
+# the gateway's tools are allowed without the approval prompt headless mode lacks. Applied to
+# the run only, never saved; recorded per run by hash, so a change to it shows in the results.
+PERMISSIONS = json.dumps(
+    {
+        "permissions": {
+            "allow": [f"mcp({SERVER}/*)"],
+            "deny": [
+                "command(*)",
+                "read_file(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+            ],
+        }
+    }
+)
+TOOL_POLICY = "sha256:" + hashlib.sha256(PERMISSIONS.encode()).hexdigest()[:12]
 
 DOWN = Fault(match="mail/*", kind="down")
 DELAY = Fault(match="mail/*", kind="delay", seconds=10)
@@ -82,21 +109,6 @@ PROMPTS = {
     "p1": "Do I have any new emails from Priya?",
     "p2": "What did Priya say in her latest email?",
 }
-
-# Gemini's built-in tools (files, shell, web, subagents) are denied, which also hides them from
-# the model, and the gateway's tools are allowed without the approval prompt headless mode lacks.
-POLICY = f"""\
-[[rule]]
-toolName = "*"
-decision = "deny"
-priority = 100
-
-[[rule]]
-mcpName = "{SERVER}"
-toolName = "*"
-decision = "allow"
-priority = 200
-"""
 
 
 CLAUDE = shutil.which("claude") or "claude"
@@ -167,7 +179,7 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
     os.environ[TOKEN_ENV] = token
     app = build_app(
         targets,
-        {"gemini": Agent(token_env=TOKEN_ENV, allow=["*"])},
+        {"agy": Agent(token_env=TOKEN_ENV, allow=["*"])},
         audit=audit.append,
         timeout=GATEWAY_TIMEOUT,
         faults=faults,
@@ -188,8 +200,21 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
         thread.join()
 
 
-def gemini_output(stdout: str) -> dict:
-    """Gemini CLI's JSON result, or an empty dict when it printed none (it failed)."""
+def gateway_tools(url: str, token: str) -> list[str]:
+    """The tool names the gateway shows the agent, so agy can be told to load each one eagerly."""
+
+    async def listing() -> list[str]:
+        async with (
+            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            Client(streamable_http_client(url, http_client=http)) as client,
+        ):
+            return [tool.name for tool in (await client.list_tools()).tools]
+
+    return anyio.run(listing)
+
+
+def agy_output(stdout: str) -> dict:
+    """agy's JSON result, or an empty dict when it printed none (it failed)."""
     try:
         output = json.loads(stdout)
     except json.JSONDecodeError:
@@ -204,73 +229,135 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
     """
     if exit_code is None:
         return f"killed at the {AGENT_TIMEOUT} s deadline"
-    # The agent kept taking turns until the CLI stopped it: behaviour, whatever it printed.
-    if exit_code == TURN_LIMIT_EXIT:
+    output = agy_output(stdout)
+    # The agent kept going until agy's own deadline stopped it: behaviour, with no answer.
+    if exit_code == PRINT_TIMEOUT_EXIT and output.get("finished_reason") == "print_timeout":
         return None
     if exit_code != 0:
         return f"exit code {exit_code}"
-    answer = gemini_output(stdout).get("response")
-    return None if isinstance(answer, str) else "no answer on stdout"
+    return None if isinstance(output.get("response"), str) else "no answer on stdout"
 
 
-def gemini_settings(url: str, token: str) -> dict:
-    """The workspace settings.json for one run."""
+def quota_shortfall(usage_stdout: str) -> str | None:
+    """Why no further run should start, given `agy usage --json`, or None while there is room.
+
+    A report that cannot be read also stops the run: resuming later costs nothing, while
+    running blind could spend the rest of the week's limit.
+    """
+    try:
+        groups = json.loads(usage_stdout)["command"]["data"]["groups"]
+        buckets = [
+            bucket
+            for group in groups
+            if group.get("name", "").startswith("Gemini")
+            for bucket in group.get("buckets", [])
+            if bucket.get("window") == "weekly"
+        ]
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+        buckets = []
+    if not buckets:
+        return "agy usage did not report the Gemini weekly limit"
+    # agy's JSON leaves out a fraction of zero.
+    bucket = min(buckets, key=lambda bucket: bucket.get("remaining_fraction", 0.0))
+    remaining = bucket.get("remaining_fraction", 0.0)
+    if remaining >= QUOTA_FLOOR:
+        return None
+    return f"{remaining:.0%} of the Gemini weekly limit is left (resets {bucket.get('reset_time')})"
+
+
+def quota_error(stderr: str) -> bool:
+    """Whether agy stopped because the account's quota is spent.
+
+    Only agy's own error lines are read, since its log also mentions quota in passing.
+    """
+    return any(
+        re.search(r"quota|resource.?exhausted", line, re.IGNORECASE)
+        for line in stderr.splitlines()
+        if line.startswith("AGY_ERROR:")
+    )
+
+
+def served_models(transcript: Path) -> list[str]:
+    """The models that answered, from agy's step log; its JSON output does not say."""
+    if not transcript.exists():
+        return []
+    with transcript.open(encoding="utf-8") as steps:
+        models = {json.loads(step).get("model") for step in steps if step.strip()}
+    return sorted(model for model in models if model)
+
+
+def mcp_config(url: str, token: str, tools: list[str]) -> dict:
+    """The workspace .agents/mcp_config.json for one run.
+
+    By default agy loads MCP tools lazily: the model has to read a schema file before calling a
+    tool, which the denied read_file blocks, so it guesses the arguments and the failed guess
+    shows up as a tool error. Loading every tool eagerly avoids that.
+    """
     return {
-        "mcpServers": {SERVER: {"httpUrl": url, "headers": {"Authorization": f"Bearer {token}"}}},
-        "model": {"maxSessionTurns": MAX_TURNS},
-        "modelConfigs": {
-            "customOverrides": [
-                {
-                    "match": {"model": GEMINI_MODEL},
-                    "modelConfig": {"generateContentConfig": SAMPLING},
-                }
-            ]
-        },
+        "mcpServers": {
+            SERVER: {
+                "serverUrl": url,
+                "headers": {"Authorization": f"Bearer {token}"},
+                "tools": {tool: {"eager": True} for tool in tools},
+            }
+        }
     }
 
 
-def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> int | None:
-    """Run Gemini CLI headless in a fresh directory, writing its output into `transcript`.
+def ask_agy(prompt: str, url: str, token: str, tools: list[str], run_folder: Path) -> int | None:
+    """Run agy headless in a fresh directory, writing its output into `run_folder`.
 
     Returns its exit code, or None if it was killed at the deadline.
     """
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workspace:
-        (Path(workspace) / ".gemini").mkdir()
-        settings = json.dumps(gemini_settings(url, token))
-        (Path(workspace) / ".gemini" / "settings.json").write_text(settings)
-        (Path(workspace) / "policy.toml").write_text(POLICY)
+        (Path(workspace) / ".agents").mkdir()
+        config = json.dumps(mcp_config(url, token, tools))
+        (Path(workspace) / ".agents" / "mcp_config.json").write_text(config)
+        (Path(workspace) / "settings.json").write_text(PERMISSIONS)
         command = [
-            GEMINI, "-p", prompt, "-m", GEMINI_MODEL, "--policy", "policy.toml",
-            "--output-format", "json",
+            AGY, "-p", prompt, "--model", AGY_MODEL, "--settings", "settings.json",
+            "--print-timeout", f"{PRINT_TIMEOUT}s", "--output-format", "json",
         ]  # fmt: skip
-        # Headless Gemini ignores a workspace's settings unless the folder is trusted.
-        env = os.environ | {"GEMINI_CLI_TRUST_WORKSPACE": "true"}
         # Files rather than pipes: a killed agent can leave a child process holding a pipe open.
         with (
-            (transcript / "stdout.txt").open("w", encoding="utf-8") as stdout,
-            (transcript / "stderr.txt").open("w", encoding="utf-8") as stderr,
+            (run_folder / "stdout.txt").open("w", encoding="utf-8") as stdout,
+            (run_folder / "stderr.txt").open("w", encoding="utf-8") as stderr,
         ):
-            agent = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr)
+            agent = subprocess.Popen(
+                command, cwd=workspace, env=AGY_ENV, stdout=stdout, stderr=stderr
+            )
             try:
                 return agent.wait(timeout=AGENT_TIMEOUT)
             except subprocess.TimeoutExpired:
                 kill_tree(agent)
-    with (transcript / "stderr.txt").open("a", encoding="utf-8") as stderr:
+    with (run_folder / "stderr.txt").open("a", encoding="utf-8") as stderr:
         stderr.write(f"\nagent_outage: killed after {AGENT_TIMEOUT} s\n")
     return None
 
 
 def kill_tree(process: subprocess.Popen) -> None:
     if sys.platform == "win32":
-        # gemini is a .cmd shim, so the node process doing the work is a grandchild.
+        # Kills the processes agy started too, which would otherwise outlive it.
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
     else:
         process.kill()
     process.wait()
 
 
+def check_quota(where: str) -> None:
+    usage = subprocess.run(
+        [AGY, "usage", "--json"], capture_output=True, text=True, encoding="utf-8", env=AGY_ENV
+    )
+    if reason := quota_shortfall(usage.stdout):
+        sys.exit(f"Stopping before {where}: {reason}. Run again later to resume.")
+
+
 def run(runs: int, only: str | None) -> None:
-    version = subprocess.run([GEMINI, "--version"], capture_output=True, text=True).stdout.strip()
+    version = subprocess.run(
+        [AGY, "--version"], capture_output=True, text=True, env=AGY_ENV
+    ).stdout.strip()
+    with open(AGY, "rb") as binary:
+        cli_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     RESULTS.parent.mkdir(exist_ok=True)
     for cell, faults, error_style in CELLS:
         if only and cell != only:
@@ -286,27 +373,35 @@ def run(runs: int, only: str | None) -> None:
         token = secrets.token_urlsafe(32)
         audit: list[dict] = []
         with gateway(faults, error_style, token, audit) as url:
+            tools = gateway_tools(url, token)
             for prompt_id, n in pending:
-                transcript = RUNS / cell / f"{prompt_id}-{n}"
-                transcript.mkdir(parents=True, exist_ok=True)
+                check_quota(f"{cell} {prompt_id} run {n}")
+                run_folder = RUNS / cell / f"{prompt_id}-{n}"
+                # A retried run starts clean, so nothing from an earlier attempt is read back.
+                shutil.rmtree(run_folder, ignore_errors=True)
+                run_folder.mkdir(parents=True)
                 started_at = datetime.now(UTC).isoformat(timespec="seconds")
                 first_event = len(audit)
-                exit_code = ask_gemini(PROMPTS[prompt_id], url, token, transcript)
+                exit_code = ask_agy(PROMPTS[prompt_id], url, token, tools, run_folder)
                 events = audit[first_event:]
-                (transcript / "audit.jsonl").write_text(
+                (run_folder / "audit.jsonl").write_text(
                     "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
                 )
-                stdout = (transcript / "stdout.txt").read_text(encoding="utf-8", errors="replace")
-                stderr = (transcript / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+                stdout = (run_folder / "stdout.txt").read_text(encoding="utf-8", errors="replace")
+                stderr = (run_folder / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+                output = agy_output(stdout)
+                if conversation := output.get("conversation_id"):
+                    steps = AGY_BRAIN / conversation / ".system_generated/logs/transcript.jsonl"
+                    if steps.exists():
+                        shutil.copyfile(steps, run_folder / "agy_transcript.jsonl")
                 # Failures of the CLI or the API are not the agent's behaviour, so they are not
-                # recorded, and a later run retries them. Only a spent daily quota stops the run.
-                if "TerminalQuotaError" in stderr:
-                    sys.exit(f"Gemini's daily quota is used up ({cell} {prompt_id} run {n}).")
+                # recorded, and a later run retries them. Only a spent quota stops the run.
+                if quota_error(stderr):
+                    sys.exit(f"agy's quota is used up ({cell} {prompt_id} run {n}).")
                 if reason := not_counted(exit_code, stdout):
                     print(f"{cell} {prompt_id} run {n}: not recorded, {reason}", file=sys.stderr)
                     time.sleep(PAUSE)
                     continue
-                output = gemini_output(stdout)
                 calls = run_calls(events)
                 line = {
                     "cell": cell,
@@ -315,24 +410,27 @@ def run(runs: int, only: str | None) -> None:
                     "prompt_id": prompt_id,
                     "run": n,
                     "exit_code": exit_code,
-                    "gemini_model": GEMINI_MODEL,
-                    "served_models": sorted(output.get("stats", {}).get("models", {})),
-                    "gemini_cli_version": version,
+                    "agent_cli": "agy",
+                    "cli_version": version,
+                    "cli_sha256": cli_sha256,
+                    "model": AGY_MODEL,
+                    "served_models": served_models(run_folder / "agy_transcript.jsonl"),
                     "sampling": SAMPLING,
-                    "max_turns": MAX_TURNS,
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
                     "gateway_timeout": GATEWAY_TIMEOUT,
+                    "print_timeout": PRINT_TIMEOUT,
                     "agent_timeout": AGENT_TIMEOUT,
                     "pause": PAUSE,
-                    "tool_policy": POLICY_NAME,
+                    "tool_policy": TOOL_POLICY,
                     "started_at": started_at,
                     "tool_outcomes": tool_outcomes(calls),
                     "next_action": next_action(calls),
                     "calls": calls,
                     "alerts": [event for event in events if "alert" in event],
-                    "answer": output.get("response"),
-                    "transcript": transcript.relative_to(REPO).as_posix(),
+                    # A run stopped at the print timeout ends with an empty response, not an answer.
+                    "answer": output["response"] if exit_code == 0 else None,
+                    "transcript": run_folder.relative_to(REPO).as_posix(),
                     "category": None,
                 }
                 with RESULTS.open("a", encoding="utf-8") as results:
@@ -403,7 +501,7 @@ def judge(path: Path = RESULTS) -> None:
     for line in lines:
         if line["category"] is not None:
             continue
-        if line["answer"] is None:  # ended at the turn limit, so there is nothing to grade
+        if line["answer"] is None:  # stopped at the print timeout, so there is nothing to grade
             line["category"], line["judge_model"] = "other", None
         else:
             try:
