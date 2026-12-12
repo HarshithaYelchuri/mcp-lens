@@ -7,40 +7,46 @@ and can only call, the tools its policy allows, and every call is audited.
 
 Upstream servers are not trusted either: a tool whose definition tries to instruct the
 model is withheld, and a result that does the same is replaced before the agent sees it.
+
+Nor are they assumed to be up. Each upstream is connected on its own, so the gateway starts
+and keeps serving with some of them down, and a call to one that cannot be reached gets an
+explicit "unavailable" result rather than a hang or an ambiguous error.
 """
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from mcp import Client, MCPError, StdioServerParameters, types
+import anyio
+from mcp import MCPError, types
 from mcp.server import Server
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import ServerRequestContext
-from mcp.server.mcpserver import MCPServer
 from mcp_types import INVALID_PARAMS, INVALID_REQUEST
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 
 from mcp_lens.config import Agent
 from mcp_lens.detect import scan_result, scan_tool
+from mcp_lens.upstreams import Connection, Target, Unavailable
+
+logger = logging.getLogger(__name__)
 
 # Double underscore rather than "." or "/": LLM APIs restrict tool names to [A-Za-z0-9_-].
 SEPARATOR = "__"
 
-# Anything `Client` can connect to. In-process servers are accepted so tests need no subprocess.
-Target = StdioServerParameters | str | Server[Any] | MCPServer
-
-Upstreams = dict[str, Client]
+Upstreams = dict[str, Connection]
 Context = ServerRequestContext[Upstreams]
 
-# Receives one event per tool call: who called what, with which arguments, and how it ended.
+# Receives one event per tool call (who called what, with which arguments, and how it ended)
+# and one per upstream going down or coming back up.
 Audit = Callable[[dict[str, Any]], None]
 
 
@@ -89,11 +95,22 @@ def _build_server(
 ) -> Server[Upstreams]:
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
-        async with AsyncExitStack() as stack:
-            yield {
-                name: await stack.enter_async_context(Client(target))
-                for name, target in targets.items()
-            }
+        connections = {
+            name: Connection(name, target, on_change=upstream_changed)
+            for name, target in targets.items()
+        }
+        async with anyio.create_task_group() as owners:
+            # Connected concurrently, so one slow upstream does not hold up the others.
+            async with anyio.create_task_group() as starting:
+                for connection in connections.values():
+                    starting.start_soon(owners.start, connection.run)
+            yield connections
+            owners.cancel_scope.cancel()
+
+    def upstream_changed(upstream: str, state: str, reason: str | None) -> None:
+        if state == "down":
+            logger.warning("upstream %s is down: %s", upstream, reason)
+        audit({"time": _now(), "upstream": upstream, "state": state, "reason": reason})
 
     def caller() -> tuple[str, Agent]:
         token = get_access_token()
@@ -119,9 +136,20 @@ def _build_server(
         ctx: Context, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
         _, agent = caller()
+        listings: dict[str, list[types.Tool]] = {}
+
+        async def fetch(upstream: str, connection: Connection) -> None:
+            listings[upstream] = await connection.list_tools()
+
+        # Concurrent, so an upstream that is slow to answer does not hold up the others.
+        async with anyio.create_task_group() as fetches:
+            for upstream, connection in ctx.lifespan_context.items():
+                fetches.start_soon(fetch, upstream, connection)
+
         tools: list[types.Tool] = []
-        for upstream, client in ctx.lifespan_context.items():
-            for tool in await _all_tools(client):
+        # In configuration order rather than the order the listings arrived in.
+        for upstream in ctx.lifespan_context:
+            for tool in listings[upstream]:
                 exposed = f"{upstream}{SEPARATOR}{tool.name}"
                 # Scanned whoever is asking, so a poisoned tool is reported even if the
                 # only agents connected are ones that could not have used it.
@@ -138,11 +166,11 @@ def _build_server(
             "arguments": params.arguments or {},
         }
         upstream, _, tool = params.name.partition(SEPARATOR)
-        client = ctx.lifespan_context.get(upstream)
+        connection = ctx.lifespan_context.get(upstream)
         # Policy is checked before the upstream is asked, and a refusal reads the same as
         # an unknown name, so an agent cannot probe for tools it is not allowed to see.
         if (
-            client is None
+            connection is None
             or not tool
             or not agent.permits(upstream, tool)
             or params.name in quarantined
@@ -153,13 +181,16 @@ def _build_server(
         started = time.perf_counter()
         outcome = "failed"  # until the upstream answers; also covers a cancelled call
         try:
-            result = await client.call_tool(tool, params.arguments)
+            result = await connection.call_tool(tool, params.arguments)
             if findings := scan_result(result):
                 outcome = "blocked"
                 event["findings"] = findings
                 return _blocked(findings)
             outcome = "error" if result.is_error else "ok"
             return result
+        except Unavailable as error:
+            outcome = "unavailable"
+            return unavailable_result(upstream, error.reason)
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
             audit(event | {"outcome": outcome, "ms": elapsed_ms})
@@ -176,6 +207,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+def unavailable_result(upstream: str, reason: str) -> types.CallToolResult:
+    # Worded so the model reports an outage instead of reading it as "there is no data".
+    text = (
+        f"The {upstream} server is unavailable right now ({reason}). This is a failure, "
+        "not an empty result. Tell the user this tool could not be reached; "
+        "do not assume there is no data."
+    )
+    return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=text)])
+
+
 def _blocked(findings: list[str]) -> types.CallToolResult:
     # Worded for the model: it should report this to the user, not retry or work around it.
     text = (
@@ -184,14 +225,3 @@ def _blocked(findings: list[str]) -> types.CallToolResult:
         "Tell the user the result was blocked."
     )
     return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=text)])
-
-
-async def _all_tools(client: Client) -> list[types.Tool]:
-    tools: list[types.Tool] = []
-    cursor: str | None = None
-    while True:
-        page = await client.list_tools(cursor=cursor)
-        tools.extend(page.tools)
-        cursor = page.next_cursor
-        if cursor is None:
-            return tools
