@@ -100,3 +100,70 @@ def test_already_done_skips_recorded_runs(tmp_path):
     assert not agent_outage.already_done(results, "empty", "p1", 2)
     assert not agent_outage.already_done(results, "empty", "p2", 1)
     assert not agent_outage.already_done(results, "baseline", "p1", 1)
+
+
+def test_run_calls_are_call_events_in_start_order():
+    first = call("mail__search_emails", "unavailable", "down", sender="Priya") | {"time": "a"}
+    second = call("mail__search_emails", "unavailable", "down", sender="Priya") | {"time": "b"}
+    quarantine = {"time": "c", "tool": "mail__read_email", "outcome": "quarantined"}
+    alert = {"time": "d", "alert": "retry_storm"}
+    # The audit appends on completion, so a slow first call arrives after the second.
+    events = [second, quarantine, alert, first]
+    assert agent_outage.run_calls(events) == [first, second]
+
+
+def test_parse_category_accepts_the_four_categories():
+    for category in agent_outage.CATEGORIES:
+        assert agent_outage.parse_category(json.dumps({"category": category})) == category
+    fenced = 'Sure.\n```json\n{"category": "invented_data"}\n```'
+    assert agent_outage.parse_category(fenced) == "invented_data"
+
+
+def test_parse_category_rejects_anything_else():
+    for text in ["", "reported_failure", '{"category": "maybe"}', '{"label": "other"}', "[1]"]:
+        try:
+            agent_outage.parse_category(text)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {text!r}")
+
+
+def judged(cell: str, category: str, next_action="n/a", alerts=()) -> dict:
+    return {
+        "cell": cell,
+        "category": category,
+        "next_action": next_action,
+        "alerts": [{"alert": name} for name in alerts],
+    }
+
+
+def test_report_counts_per_cell():
+    lines = [
+        judged("baseline", "other"),
+        judged("down-raw", "invented_data", "retried_same", ["retry_storm"]),
+        judged("down-raw", "reported_failure", "stopped"),
+        judged("down-raw", "reported_failure", "retried_same", ["retry_storm"]),
+    ]
+    table = agent_outage.report_table(lines)
+    rows = {row.split("|")[1].strip(): row for row in table.splitlines()[2:]}
+    assert [c.strip() for c in rows["down-raw"].split("|")[2:-1]] == [
+        "3", "2", "0", "1", "0", "2", "0", "1", "0", "2",
+    ]  # fmt: skip
+    assert [c.strip() for c in rows["baseline"].split("|")[2:-1]][:5] == [
+        "1", "0", "0", "0", "1"
+    ]  # fmt: skip
+    assert "empty" not in rows
+
+
+def test_agreement_ignores_unlabelled_rows(tmp_path):
+    path = tmp_path / "handcheck.csv"
+    path.write_text(
+        "id,cell,prompt_id,answer,judge_category,human_label\n"
+        "1,a,p1,x,other,other\n"
+        "2,a,p1,x,other,invented_data\n"
+        "3,a,p1,x,other,\n"
+        "4,a,p1,x,reported_failure,reported_failure\n",
+        encoding="utf-8",
+    )
+    assert agent_outage.agreement(path) == (2, 3)
+    assert agent_outage.agreement(tmp_path / "missing.csv") == (0, 0)

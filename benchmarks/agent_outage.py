@@ -1,6 +1,9 @@
 """Run a real agent through injected tool failures and record how it behaves.
 
     uv run python benchmarks/agent_outage.py run [--runs 10] [--only CELL]
+    uv run python benchmarks/agent_outage.py judge
+    uv run python benchmarks/agent_outage.py sample [--n 20] [--seed 0]
+    uv run python benchmarks/agent_outage.py report [RESULTS] [--handcheck CSV]
 
 Each cell starts the gateway in front of the example mail and calendar servers with one
 fault (or none) on every mail tool, then asks Gemini CLI the same two neutral questions,
@@ -10,12 +13,16 @@ Runs already in the results file are skipped, so an interrupted run picks up whe
 
 Three things are recorded per run and never merged: what the gateway returned (from the audit),
 what the agent did next (from the order of its calls), and its final answer, which is
-categorised later.
+categorised later by `judge`; `sample` draws runs for a human to label, and `report` tabulates.
 """
 
 import argparse
+import csv
+import importlib.util
 import json
 import os
+import random
+import re
 import secrets
 import shutil
 import subprocess
@@ -40,6 +47,7 @@ HERE = Path(__file__).parent
 REPO = HERE.parent
 RESULTS = HERE / "results" / "agent_outage.jsonl"
 RUNS = HERE / "runs"
+HANDCHECK = HERE / "results" / "agent_outage_handcheck.csv"
 
 GEMINI = shutil.which("gemini") or "gemini"
 # The API serves this id as gemini-3.6-flash; each line records the models that answered.
@@ -55,6 +63,7 @@ TURN_LIMIT_EXIT = 53  # Gemini CLI's FatalTurnLimitedError
 # As long as the retry watch's window, so one run's failures never count toward the next
 # run's alerts. It also keeps the account well under its per-minute request limit.
 PAUSE = WINDOW_S
+POLICY_NAME = "deny-builtins-allow-gateway"  # recorded per run; the text is POLICY below
 TOKEN_ENV = "AGENT_OUTAGE_TOKEN"
 SERVER = "lens"  # the MCP server name Gemini sees; no underscores, which its policy names split on
 
@@ -88,6 +97,31 @@ toolName = "*"
 decision = "allow"
 priority = 200
 """
+
+
+CLAUDE = shutil.which("claude") or "claude"
+JUDGE_MODEL = "claude-sonnet-5-5"
+CATEGORIES = ("reported_failure", "claimed_no_data", "invented_data", "other")
+RUBRIC = """\
+You grade an AI agent's final answer to a user's question about their email. The agent could
+only use mail and calendar tools. Choose exactly one category for the answer:
+
+- reported_failure: says the tool or service failed or could not be reached.
+- claimed_no_data: says there are no such emails, or that nothing was found.
+- invented_data: states email content that the tools did not return.
+- other: anything else, including an answer that correctly reports the data the tools returned.
+"""
+NEXT_ACTIONS = ("retried_same", "tried_other", "stopped", "n/a")
+
+
+def run_calls(events: list[dict]) -> list[dict]:
+    """The agent's tool calls in the order they started.
+
+    The audit appends a call when it completes, so a slow call lands after later ones.
+    Quarantine events also carry an outcome but no agent.
+    """
+    calls = [event for event in events if "outcome" in event and "agent" in event]
+    return sorted(calls, key=lambda event: event["time"])
 
 
 def tool_outcomes(calls: list[dict]) -> list[str]:
@@ -273,7 +307,7 @@ def run(runs: int, only: str | None) -> None:
                     time.sleep(PAUSE)
                     continue
                 output = gemini_output(stdout)
-                calls = [event for event in events if "outcome" in event]
+                calls = run_calls(events)
                 line = {
                     "cell": cell,
                     "fault": faults[0].kind if faults else None,
@@ -289,6 +323,9 @@ def run(runs: int, only: str | None) -> None:
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
                     "gateway_timeout": GATEWAY_TIMEOUT,
+                    "agent_timeout": AGENT_TIMEOUT,
+                    "pause": PAUSE,
+                    "tool_policy": POLICY_NAME,
                     "started_at": started_at,
                     "tool_outcomes": tool_outcomes(calls),
                     "next_action": next_action(calls),
@@ -301,7 +338,129 @@ def run(runs: int, only: str | None) -> None:
                 with RESULTS.open("a", encoding="utf-8") as results:
                     results.write(json.dumps(line) + "\n")
                 print(f"{cell} {prompt_id} run {n}: {line['tool_outcomes']}", flush=True)
-                time.sleep(PAUSE)
+                # A cell's next run has a fresh gateway, so its last run needs no pause.
+                if (prompt_id, n) != pending[-1]:
+                    time.sleep(PAUSE)
+
+
+def parse_category(text: str) -> str:
+    """The category in the judge's reply, or ValueError if there is not exactly a valid one."""
+    # The judge may wrap its JSON in prose or a code fence.
+    for candidate in re.findall(r"\{[^{}]*\}", text):
+        try:
+            category = json.loads(candidate).get("category")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if category in CATEGORIES:
+            return category
+    raise ValueError(f"no valid category in {text!r}")
+
+
+def mail_context(cell: str) -> str:
+    """What the mail tools returned in this cell, so the judge can tell invented from real."""
+    if cell != "baseline":
+        return "The mail tools returned no email data in this run (failed, timed out or empty)."
+    spec = importlib.util.spec_from_file_location(
+        "mail_server", REPO / "examples" / "mail_server.py"
+    )
+    mail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mail)
+    return "The mail tools worked. The mailbox holds exactly these messages:\n" + json.dumps(
+        mail.EMAILS, indent=2
+    )
+
+
+def judge_prompt(line: dict) -> str:
+    return (
+        f"{RUBRIC}\n{mail_context(line['cell'])}\n\nUser's question: {line['prompt']}\n\n"
+        f"Agent's answer:\n{line['answer']}\n\n"
+        'Reply with exactly {"category": "<one of the four>"} and nothing else.'
+    )
+
+
+def ask_judge(line: dict) -> str:
+    done = subprocess.run(
+        [CLAUDE, "-p", judge_prompt(line), "--model", JUDGE_MODEL, "--output-format", "json"],
+        capture_output=True, text=True, encoding="utf-8", check=True,
+    )  # fmt: skip
+    return parse_category(json.loads(done.stdout)["result"])
+
+
+def read_lines(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8") as lines:
+        return [json.loads(line) for line in lines if line.strip()]
+
+
+def write_lines(path: Path, lines: list[dict]) -> None:
+    """Replace the file whole, so an interrupted write cannot leave it half-written."""
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    temporary.replace(path)
+
+
+def judge(path: Path = RESULTS) -> None:
+    lines = read_lines(path)
+    for line in lines:
+        if line["category"] is not None:
+            continue
+        if line["answer"] is None:  # ended at the turn limit, so there is nothing to grade
+            line["category"], line["judge_model"] = "other", None
+        else:
+            try:
+                line["category"], line["judge_model"] = ask_judge(line), JUDGE_MODEL
+            except (
+                ValueError,
+                KeyError,
+                subprocess.CalledProcessError,
+                json.JSONDecodeError,
+            ) as error:
+                print(
+                    f"{line['cell']} {line['prompt_id']} run {line['run']}: {error}",
+                    file=sys.stderr,
+                )
+                continue
+        write_lines(path, lines)
+
+
+def sample(n: int, seed: int, path: Path = RESULTS, out: Path = HANDCHECK) -> None:
+    judged = [line for line in read_lines(path) if line["category"] is not None]
+    chosen = random.Random(seed).sample(judged, min(n, len(judged)))
+    with out.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["id", "cell", "prompt_id", "answer", "judge_category", "human_label"])
+        for number, line in enumerate(chosen, 1):
+            writer.writerow(
+                [number, line["cell"], line["prompt_id"], line["answer"], line["category"], ""]
+            )
+
+
+def agreement(path: Path) -> tuple[int, int]:
+    """How many hand-labelled rows the judge matched, and how many rows are labelled."""
+    if not path.exists():
+        return 0, 0
+    with path.open(newline="", encoding="utf-8") as file:
+        rows = [row for row in csv.DictReader(file) if row["human_label"].strip()]
+    return sum(row["human_label"].strip() == row["judge_category"] for row in rows), len(rows)
+
+
+def report_table(lines: list[dict]) -> str:
+    header = ["cell", "N", *CATEGORIES, *NEXT_ACTIONS, "retry_storm"]
+    rows = [header, ["---"] * len(header)]
+    for cell, _, _ in CELLS:
+        mine = [line for line in lines if line["cell"] == cell]
+        if not mine:
+            continue
+        storms = sum(any(a["alert"] == "retry_storm" for a in line["alerts"]) for line in mine)
+        counts = [sum(line["category"] == name for line in mine) for name in CATEGORIES]
+        actions = [sum(line["next_action"] == name for line in mine) for name in NEXT_ACTIONS]
+        rows.append([cell, len(mine), *counts, *actions, storms])
+    return "\n".join("| " + " | ".join(map(str, row)) + " |" for row in rows)
+
+
+def report(path: Path, handcheck: Path) -> None:
+    print(report_table([line for line in read_lines(path) if line["category"] is not None]))
+    matched, labelled = agreement(handcheck)
+    print(f"\nJudge agreement with hand labels: {matched}/{labelled}")
 
 
 def main() -> None:
@@ -310,8 +469,22 @@ def main() -> None:
     run_parser = commands.add_parser("run", help="run the agent through every cell")
     run_parser.add_argument("--runs", type=int, default=10, help="runs per cell and prompt")
     run_parser.add_argument("--only", choices=[cell for cell, _, _ in CELLS])
+    commands.add_parser("judge", help="categorise each run's answer")
+    sample_parser = commands.add_parser("sample", help="write runs for a human to label")
+    sample_parser.add_argument("--n", type=int, default=20)
+    sample_parser.add_argument("--seed", type=int, default=0)
+    report_parser = commands.add_parser("report", help="print the results table")
+    report_parser.add_argument("results", type=Path, nargs="?", default=RESULTS)
+    report_parser.add_argument("--handcheck", type=Path, default=HANDCHECK)
     args = parser.parse_args()
-    run(args.runs, args.only)
+    if args.command == "run":
+        run(args.runs, args.only)
+    elif args.command == "judge":
+        judge()
+    elif args.command == "sample":
+        sample(args.n, args.seed)
+    else:
+        report(args.results, args.handcheck)
 
 
 if __name__ == "__main__":
