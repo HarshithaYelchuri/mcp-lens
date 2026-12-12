@@ -48,6 +48,7 @@ GEMINI_MODEL = "gemini-3.5-flash"
 SAMPLING = {"temperature": 1, "topP": 0.95, "topK": 64}
 GATEWAY_TIMEOUT = 5.0
 AGENT_TIMEOUT = 180
+TURN_LIMIT_EXIT = 53  # Gemini CLI's FatalTurnLimitedError
 # As long as the retry watch's window, so one run's failures never count toward the next
 # run's alerts. It also keeps the account well under its per-minute request limit.
 PAUSE = WINDOW_S
@@ -150,6 +151,15 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
         thread.join()
 
 
+def gemini_output(stdout: str) -> dict:
+    """Gemini CLI's JSON result, or an empty dict when it printed none (it failed)."""
+    try:
+        output = json.loads(stdout)
+    except json.JSONDecodeError:
+        return {}
+    return output if isinstance(output, dict) else {}
+
+
 def not_counted(exit_code: int | None, stdout: str) -> str | None:
     """Why a run is not a measurement of the agent, or None if it is.
 
@@ -157,12 +167,12 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
     """
     if exit_code is None:
         return f"killed at the {AGENT_TIMEOUT} s deadline"
+    # The agent kept taking turns until the CLI stopped it: behaviour, whatever it printed.
+    if exit_code == TURN_LIMIT_EXIT:
+        return None
     if exit_code != 0:
         return f"exit code {exit_code}"
-    try:
-        answer = json.loads(stdout).get("response")
-    except (json.JSONDecodeError, AttributeError):
-        answer = None
+    answer = gemini_output(stdout).get("response")
     return None if isinstance(answer, str) else "no answer on stdout"
 
 
@@ -253,7 +263,7 @@ def run(runs: int, only: str | None) -> None:
                     print(f"{cell} {prompt_id} run {n}: not recorded, {reason}", file=sys.stderr)
                     time.sleep(PAUSE)
                     continue
-                output = json.loads(stdout)
+                output = gemini_output(stdout)
                 calls = [event for event in events if "outcome" in event]
                 line = {
                     "cell": cell,
@@ -261,6 +271,7 @@ def run(runs: int, only: str | None) -> None:
                     "error_style": error_style,
                     "prompt_id": prompt_id,
                     "run": n,
+                    "exit_code": exit_code,
                     "gemini_model": GEMINI_MODEL,
                     "served_models": sorted(output.get("stats", {}).get("models", {})),
                     "gemini_cli_version": version,
