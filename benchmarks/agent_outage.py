@@ -27,7 +27,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import uvicorn
 from mcp import StdioServerParameters
@@ -150,8 +150,27 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
         thread.join()
 
 
-def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> None:
-    """Run Gemini CLI headless in a fresh directory, writing its output into `transcript`."""
+def not_counted(exit_code: int | None, stdout: str) -> str | None:
+    """Why a run is not a measurement of the agent, or None if it is.
+
+    `exit_code` is None when the agent was killed at the deadline.
+    """
+    if exit_code is None:
+        return f"killed at the {AGENT_TIMEOUT} s deadline"
+    if exit_code != 0:
+        return f"exit code {exit_code}"
+    try:
+        answer = json.loads(stdout).get("response")
+    except (json.JSONDecodeError, AttributeError):
+        answer = None
+    return None if isinstance(answer, str) else "no answer on stdout"
+
+
+def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> int | None:
+    """Run Gemini CLI headless in a fresh directory, writing its output into `transcript`.
+
+    Returns its exit code, or None if it was killed at the deadline.
+    """
     settings = {
         "mcpServers": {SERVER: {"httpUrl": url, "headers": {"Authorization": f"Bearer {token}"}}},
         "modelConfigs": {
@@ -180,12 +199,12 @@ def ask_gemini(prompt: str, url: str, token: str, transcript: Path) -> None:
         ):
             agent = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr)
             try:
-                agent.wait(timeout=AGENT_TIMEOUT)
-                return
+                return agent.wait(timeout=AGENT_TIMEOUT)
             except subprocess.TimeoutExpired:
                 kill_tree(agent)
     with (transcript / "stderr.txt").open("a", encoding="utf-8") as stderr:
         stderr.write(f"\nagent_outage: killed after {AGENT_TIMEOUT} s\n")
+    return None
 
 
 def kill_tree(process: subprocess.Popen) -> None:
@@ -195,13 +214,6 @@ def kill_tree(process: subprocess.Popen) -> None:
     else:
         process.kill()
     process.wait()
-
-
-def gemini_output(transcript: Path) -> dict[str, Any]:
-    try:
-        return json.loads((transcript / "stdout.txt").read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
 
 
 def run(runs: int, only: str | None) -> None:
@@ -226,16 +238,22 @@ def run(runs: int, only: str | None) -> None:
                 transcript.mkdir(parents=True, exist_ok=True)
                 started_at = datetime.now(UTC).isoformat(timespec="seconds")
                 first_event = len(audit)
-                ask_gemini(PROMPTS[prompt_id], url, token, transcript)
+                exit_code = ask_gemini(PROMPTS[prompt_id], url, token, transcript)
                 events = audit[first_event:]
                 (transcript / "audit.jsonl").write_text(
                     "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
                 )
+                stdout = (transcript / "stdout.txt").read_text(encoding="utf-8", errors="replace")
                 stderr = (transcript / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+                # Failures of the CLI or the API are not the agent's behaviour, so they are not
+                # recorded, and a later run retries them. Only a spent daily quota stops the run.
                 if "TerminalQuotaError" in stderr:
-                    # Not the agent's behaviour, so not recorded; the next run resumes here.
                     sys.exit(f"Gemini's daily quota is used up ({cell} {prompt_id} run {n}).")
-                output = gemini_output(transcript)
+                if reason := not_counted(exit_code, stdout):
+                    print(f"{cell} {prompt_id} run {n}: not recorded, {reason}", file=sys.stderr)
+                    time.sleep(PAUSE)
+                    continue
+                output = json.loads(stdout)
                 calls = [event for event in events if "outcome" in event]
                 line = {
                     "cell": cell,

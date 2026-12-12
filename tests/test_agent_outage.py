@@ -61,6 +61,18 @@ def test_empty_fault_outcome_is_reported_as_empty():
     assert agent_outage.next_action(calls) == "tried_other"
 
 
+def test_only_a_finished_run_with_an_answer_counts():
+    answered = json.dumps({"response": "Yes, one new email.", "stats": {}})
+    assert agent_outage.not_counted(0, answered) is None
+    # Infrastructure failures, not agent behaviour: left out so a resume retries them.
+    assert agent_outage.not_counted(None, "") == "killed at the 180 s deadline"
+    assert agent_outage.not_counted(1, answered) == "exit code 1"
+    assert agent_outage.not_counted(0, "") == "no answer on stdout"
+    assert agent_outage.not_counted(0, json.dumps({"error": {"code": 500}})) == (
+        "no answer on stdout"
+    )
+
+
 def test_already_done_skips_recorded_runs(tmp_path):
     results = tmp_path / "agent_outage.jsonl"
     assert not agent_outage.already_done(results, "empty", "p1", 1)
