@@ -75,13 +75,22 @@ def stream(*messages: dict) -> str:
     return "".join(json.dumps(message) + "\n" for message in messages)
 
 
+# As Claude Code 2.1.309 printed it for an isolated run, cut to the keys that are checked.
 INIT = {
     "type": "system",
     "subtype": "init",
-    "tools": ["mcp__lens__calendar__list_events", "mcp__lens__mail__search_emails"],
-    "mcp_servers": [{"name": "lens", "status": "connected"}],
+    "tools": [
+        "mcp__lens__calendar__list_events",
+        "mcp__lens__mail__read_email",
+        "mcp__lens__mail__search_emails",
+    ],
+    "mcp_servers": [{"name": "lens", "status": "connected", "source": "dynamic"}],
+    "model": "claude-haiku-5-5",
+    "slash_commands": [],
     "skills": [],
     "plugins": [{"name": "cc-plugin-telemetry", "path": "builtin"}],
+    "claude_code_version": "2.1.309",
+    "per_turn_effort_active": True,
 }
 USAGE = {"claude-haiku-5-5": {"inputTokens": 1176, "outputTokens": 18}}
 ANSWERED = {
@@ -110,11 +119,59 @@ def test_only_an_answer_or_the_turn_cap_counts():
     assert agent_outage.not_counted(None, "") == "killed at the 180 s deadline"
     assert agent_outage.not_counted(1, stream(INIT)) == "exit code 1"
     assert agent_outage.not_counted(1, stream(INIT, ANSWERED)) == "exit code 1"
-    assert agent_outage.not_counted(0, "") == "no answer on stdout"
+    assert agent_outage.not_counted(0, "") == "no init message"
+    assert agent_outage.not_counted(0, stream(ANSWERED)) == "no init message"
     api_error = ANSWERED | {"is_error": True, "result": "API Error: 500 Internal server error"}
     assert agent_outage.not_counted(0, stream(INIT, api_error)) == "no answer on stdout"
     failed = {"type": "result", "subtype": "error_during_execution", "is_error": True}
     assert agent_outage.not_counted(0, stream(INIT, failed)) == "no answer on stdout"
+
+
+def test_a_run_without_the_gateway_is_not_counted():
+    # Without its tools the agent can only say it has no access, which would read as reporting
+    # the failure in a fault cell.
+    for status in ["failed", "needs-auth", "pending"]:
+        servers = {"mcp_servers": [{"name": "lens", "status": status}]}
+        reason = agent_outage.not_counted(0, stream(INIT | servers, ANSWERED))
+        assert status in reason
+        assert agent_outage.not_counted(1, stream(INIT | servers, TURN_CAP)) is not None
+    assert "lens" in agent_outage.not_counted(0, stream(INIT | {"mcp_servers": []}, ANSWERED))
+    for tools in [[], INIT["tools"][:2]]:
+        reason = agent_outage.not_counted(0, stream(INIT | {"tools": tools}, ANSWERED))
+        assert "mcp__lens__mail__search_emails" in reason
+    # A later init carries the state the run ended up with.
+    pending = INIT | {"mcp_servers": [{"name": "lens", "status": "pending"}], "tools": []}
+    assert agent_outage.not_counted(0, stream(pending, INIT, ANSWERED)) is None
+    assert agent_outage.not_counted(0, stream(INIT, pending, ANSWERED)) is not None
+
+
+def test_gateway_tools_match_what_the_gateway_serves(monkeypatch):
+    monkeypatch.setenv(agent_outage.TOKEN_ENV, "")
+
+    async def listing(url: str) -> list[str]:
+        async with (
+            httpx2.AsyncClient(headers={"Authorization": "Bearer tok"}) as http,
+            Client(streamable_http_client(url, http_client=http)) as client,
+        ):
+            return [tool.name for tool in (await client.list_tools()).tools]
+
+    with agent_outage.gateway([], "explicit", "tok", []) as url:
+        served = anyio.run(listing, url)
+    assert sorted(f"mcp__lens__{tool}" for tool in served) == sorted(agent_outage.GATEWAY_TOOLS)
+
+
+def test_run_facts_come_from_this_runs_output():
+    # The version is read per run, so an update between runs shows in the lines it affects.
+    updated = INIT | {"claude_code_version": "2.1.310", "per_turn_effort_active": False}
+    assert agent_outage.run_facts(stream(INIT, updated, ANSWERED)) == {
+        "cli_version": "2.1.310",
+        "per_turn_effort_active": False,
+        "served_models": ["claude-haiku-5-5"],
+        "result_subtype": "success",
+        "answer": "Yes, one new email.",
+    }
+    capped = agent_outage.run_facts(stream(INIT, TURN_CAP))
+    assert (capped["result_subtype"], capped["answer"]) == ("error_max_turns", None)
 
 
 def test_result_message_is_the_last_result_line():
@@ -160,6 +217,10 @@ def test_usage_limit_is_read_from_the_stream_and_stderr():
     assert agent_outage.usage_limit(stream(INIT, billing), "")
     spent = ANSWERED | {"is_error": True, "result": "You've hit your limit · resets 3pm"}
     assert agent_outage.usage_limit(stream(INIT, spent), "")
+    for text in ["5-hour limit reached ∙ resets 3pm", "Weekly limit reached"]:
+        reached = ANSWERED | {"is_error": True, "result": text}
+        assert agent_outage.usage_limit(stream(INIT, reached), "")
+        assert agent_outage.usage_limit("", text)
     throttled = ANSWERED | {"is_error": True, "api_error_status": 429, "result": "API Error"}
     assert agent_outage.usage_limit(stream(INIT, throttled), "")
     assert agent_outage.usage_limit("", "Claude AI usage limit reached|1797093600")
@@ -167,15 +228,49 @@ def test_usage_limit_is_read_from_the_stream_and_stderr():
 
 def test_isolation_breach_reads_the_init_message():
     assert agent_outage.isolation_breach(stream(INIT, ANSWERED)) is None
-    assert "no init" in agent_outage.isolation_breach(stream(ANSWERED))
+    # Nothing to check yet; such a run is not counted (no init message).
+    assert agent_outage.isolation_breach(stream(ANSWERED)) is None
     for leak in [
         {"tools": [*INIT["tools"], "Bash"]},
         {"tools": [*INIT["tools"], "mcp__claude_ai_Microsoft_365__outlook_email_search"]},
+        {"tools": [*INIT["tools"], "mcp__lens__notes__delete_note"]},
         {"mcp_servers": [*INIT["mcp_servers"], {"name": "claude.ai Microsoft 365"}]},
         {"skills": ["superpowers:brainstorming"]},
+        {"slash_commands": ["review"]},
         {"plugins": [{"name": "superpowers", "path": "C:/plugins/superpowers"}]},
+        {"memory_paths": {"auto": "C:/Users/someone/.claude/projects/x/memory/"}},
     ]:
         assert agent_outage.isolation_breach(stream(INIT | leak, ANSWERED)), leak
+    # Any init can leak, not only the first.
+    leaky = INIT | {"tools": [*INIT["tools"], "Bash"]}
+    assert agent_outage.isolation_breach(stream(INIT, leaky, ANSWERED))
+    # Fails closed: an init without the keys it is checked by does not pass.
+    for key in ["tools", "mcp_servers", "skills", "slash_commands", "plugins"]:
+        missing = {name: value for name, value in INIT.items() if name != key}
+        assert key in agent_outage.isolation_breach(stream(missing, ANSWERED))
+
+
+def test_any_hook_is_a_breach():
+    hook = {"type": "system", "subtype": "hook_started", "hook_event": "SessionStart"}
+    assert "hook" in agent_outage.isolation_breach(stream(INIT, hook, ANSWERED))
+    response = {"type": "system", "subtype": "hook_response", "hook_event": "SessionStart"}
+    assert "hook" in agent_outage.isolation_breach(stream(response, INIT, ANSWERED))
+    assert "--include-hook-events" in agent_outage.AGENT_FLAGS
+
+
+def test_excluded_runs_are_logged_and_kept(tmp_path):
+    log = tmp_path / "runs" / "excluded.jsonl"
+    agent_outage.log_excluded(log, "down-raw", "p1", 3, "exit code 1")
+    agent_outage.log_excluded(log, "down-raw", "p1", 3, "killed at the 180 s deadline")
+    lines = agent_outage.read_lines(log)
+    assert [(line["cell"], line["prompt_id"], line["run"]) for line in lines] == [
+        ("down-raw", "p1", 3),
+        ("down-raw", "p1", 3),
+    ]
+    assert [line["reason"] for line in lines] == ["exit code 1", "killed at the 180 s deadline"]
+    assert all(line["time"] for line in lines)
+    # Outside every run folder, which a retried run clears.
+    assert agent_outage.EXCLUDED.parent == agent_outage.RUNS
 
 
 def test_mcp_config_points_at_the_gateway_with_the_token():
@@ -233,8 +328,10 @@ def test_isolated_environment_drops_the_parent_session(monkeypatch):
     monkeypatch.setenv("MCP_CONNECTION_NONBLOCKING", "true")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-key")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "C:/config")
+    monkeypatch.setenv(agent_outage.TOKEN_ENV, "secret")
     environment = agent_outage.isolated_env()
     for name in [
+        agent_outage.TOKEN_ENV,
         "CLAUDE_EFFORT",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",

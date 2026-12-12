@@ -53,12 +53,18 @@ REPO = HERE.parent
 RESULTS = HERE / "results" / "agent_outage.jsonl"
 RUNS = HERE / "runs"
 HANDCHECK = HERE / "results" / "agent_outage_handcheck.csv"
+# Runs that were not recorded, so attrition per cell can be reported. Outside every run folder,
+# which a retried run clears.
+EXCLUDED = RUNS / "excluded.jsonl"
 
 # The installer puts claude in ~/.local/bin, which only some shells add to PATH.
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
 AGENT_MODEL = "claude-haiku-5-5"
 AGENT_LABEL = "claude-haiku"  # who the gateway's audit says made each call
 SAMPLING = "vendor default (not exposed)"
+# --effort exists, but whether Haiku honours it could not be checked, so it is left alone and the
+# init message's per_turn_effort_active is recorded instead.
+EFFORT = "vendor default (not pinned)"
 GATEWAY_TIMEOUT = 5.0
 # A loop on a dead tool ends here, which is recorded as behaviour; the kill is for a hung CLI.
 MAX_TURNS = 10
@@ -68,6 +74,10 @@ AGENT_TIMEOUT = 180
 PAUSE = WINDOW_S
 TOKEN_ENV = "AGENT_OUTAGE_TOKEN"
 SERVER = "lens"  # the MCP server name the agent sees, so its tools are mcp__lens__<tool>
+GATEWAY_TOOLS = tuple(
+    f"mcp__{SERVER}__{tool}"
+    for tool in ("mail__search_emails", "mail__read_email", "calendar__list_events")
+)
 
 # Cuts Claude Code off from the user's own setup, for the agent and the judge alike: no built-in
 # tools, no MCP server but the --mcp-config one (so no claude.ai connectors), no user or project
@@ -83,16 +93,19 @@ ISOLATION_ENV = {
 }
 # Variables a parent Claude Code session sets (effort, non-blocking MCP start) or that would
 # switch from the user's plan to an API key. Run from inside a session, they would leak into it.
-INHERITED = ("CLAUDE", "ANTHROPIC", "MCP_")
+INHERITED = ("CLAUDE", "ANTHROPIC", "MCP_", "AI_AGENT")
 # The gateway's tools run without the approval prompt headless mode lacks; anything else is
-# refused rather than prompted for.
-AGENT_FLAGS = [*ISOLATION, "--allowedTools", f"mcp__{SERVER}", "--permission-mode", "dontAsk"]
+# refused rather than prompted for. Hook events are printed so that any hook that runs shows.
+AGENT_FLAGS = [
+    *ISOLATION, "--allowedTools", f"mcp__{SERVER}", "--permission-mode", "dontAsk",
+    "--include-hook-events",
+]  # fmt: skip
 TOOL_POLICY = (
     "sha256:" + hashlib.sha256(json.dumps([AGENT_FLAGS, ISOLATION_ENV]).encode()).hexdigest()[:12]
 )
 # Plan limits as Claude Code reports them: on the assistant message, or in its final text.
 LIMIT_ERRORS = ("rate_limit", "billing_error")
-LIMIT_TEXT = re.compile(r"hit your .*limit|usage limit|rate limit", re.IGNORECASE)
+LIMIT_TEXT = re.compile(r"hit your .*limit|usage limit|rate limit|limit reached", re.IGNORECASE)
 
 DOWN = Fault(match="mail/*", kind="down")
 DELAY = Fault(match="mail/*", kind="delay", seconds=10)
@@ -204,12 +217,13 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
 def isolated_env() -> dict[str, str]:
     """This process's environment without a parent Claude session's settings, plus ISOLATION_ENV.
 
-    CLAUDE_CONFIG_DIR stays: it says where the user's sign-in is.
+    CLAUDE_CONFIG_DIR stays: it says where the user's sign-in is. The gateway token goes: the
+    agent gets it from the --mcp-config file only.
     """
     return {
         name: value
         for name, value in os.environ.items()
-        if name == "CLAUDE_CONFIG_DIR" or not name.startswith(INHERITED)
+        if name == "CLAUDE_CONFIG_DIR" or not (name.startswith(INHERITED) or name == TOKEN_ENV)
     } | ISOLATION_ENV
 
 
@@ -249,6 +263,15 @@ def stream_messages(stdout: str) -> list[dict]:
     return messages
 
 
+def init_messages(stdout: str) -> list[dict]:
+    """Claude Code's init messages; it prints one at start and again when its state changes."""
+    return [
+        message
+        for message in stream_messages(stdout)
+        if (message.get("type"), message.get("subtype")) == ("system", "init")
+    ]
+
+
 def result_message(stdout: str) -> dict:
     """Claude Code's final result, or an empty dict when it printed none (it failed or was killed).
 
@@ -266,6 +289,19 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
     """
     if exit_code is None:
         return f"killed at the {AGENT_TIMEOUT} s deadline"
+    if not (inits := init_messages(stdout)):
+        return "no init message"
+    # Without its tools the agent can only say it has no access, which in a fault cell would
+    # read as reporting the failure. The last init has the state the run ended up with.
+    status = next(
+        (server.get("status") for server in inits[-1].get("mcp_servers", [])
+         if server.get("name") == SERVER),
+        "missing",
+    )  # fmt: skip
+    if status != "connected":
+        return f"the gateway ({SERVER}) was {status}"
+    if missing := [tool for tool in GATEWAY_TOOLS if tool not in inits[-1].get("tools", [])]:
+        return f"gateway tools missing: {missing}"
     result = result_message(stdout)
     # The agent kept calling tools until the turn cap stopped it: behaviour, with no answer.
     if result.get("subtype") == "error_max_turns":
@@ -306,38 +342,61 @@ def usage_limit(stdout: str, stderr: str) -> str | None:
 
 
 def isolation_breach(stdout: str) -> str | None:
-    """What reached the agent beyond the gateway, from the init message Claude Code prints first.
+    """What reached the agent beyond the gateway, from the init and hook messages it printed.
 
-    Checked on every counted run, so a Claude Code update that loosens a flag stops the run
-    rather than mixing unisolated runs into the results.
+    Checked on every run with an init message, counted or not, so a Claude Code update that
+    loosens a flag stops the experiment rather than mixing unisolated runs into the results.
+    Fails closed: an init without a key it is checked by is a breach too.
     """
-    init = next(
-        (
-            message
-            for message in stream_messages(stdout)
-            if (message.get("type"), message.get("subtype")) == ("system", "init")
-        ),
-        None,
-    )
-    if init is None:
-        return "no init message"
-    tools = [tool for tool in init.get("tools", []) if not tool.startswith(f"mcp__{SERVER}__")]
-    servers = [server.get("name") for server in init.get("mcp_servers", [])]
-    plugins = [plugin.get("name") for plugin in init.get("plugins", [])
-               if plugin.get("path") != "builtin"]  # fmt: skip
-    if tools:
-        return f"tools beyond the gateway: {tools}"
-    if servers != [SERVER]:
-        return f"MCP servers: {servers}"
-    if init.get("skills"):
-        return f"skills: {init['skills']}"
-    if plugins:
-        return f"plugins: {plugins}"
+    messages = stream_messages(stdout)
+    if any(str(message.get("subtype", "")).startswith("hook_") for message in messages):
+        return "a hook ran"
+    for init in init_messages(stdout):
+        if missing := [
+            key
+            for key in ("tools", "mcp_servers", "skills", "slash_commands", "plugins")
+            if key not in init
+        ]:
+            return f"the init message lacks {missing}"
+        tools = [tool for tool in init["tools"] if tool not in GATEWAY_TOOLS]
+        servers = [server.get("name") for server in init["mcp_servers"]]
+        plugins = [plugin.get("name") for plugin in init["plugins"]
+                   if plugin.get("path") != "builtin"]  # fmt: skip
+        if tools:
+            return f"tools beyond the gateway: {tools}"
+        if servers not in ([SERVER], []):
+            return f"MCP servers: {servers}"
+        if init["skills"] or init["slash_commands"]:
+            return f"skills or commands: {init['skills'] + init['slash_commands']}"
+        if plugins:
+            return f"plugins: {plugins}"
+        if init.get("memory_paths"):
+            return f"memory: {init['memory_paths']}"
     return None
 
 
 def served_models(result: dict) -> list[str]:
     return sorted(result.get("modelUsage") or {})
+
+
+def run_facts(stdout: str) -> dict:
+    """What a counted run's own output says about it, read per run so a CLI update mid-way shows."""
+    init, result = init_messages(stdout)[-1], result_message(stdout)
+    return {
+        "cli_version": init.get("claude_code_version"),
+        "per_turn_effort_active": init.get("per_turn_effort_active"),
+        "served_models": served_models(result),
+        "result_subtype": result["subtype"],
+        # A run stopped at the turn cap has no answer.
+        "answer": result["result"] if result["subtype"] == "success" else None,
+    }
+
+
+def log_excluded(path: Path, cell: str, prompt_id: str, run: int, reason: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"cell": cell, "prompt_id": prompt_id, "run": run, "reason": reason}
+    with path.open("a", encoding="utf-8") as excluded:
+        excluded.write(json.dumps(line | {"time": datetime.now(UTC).isoformat()}) + "\n")
 
 
 def ask_agent(prompt: str, url: str, token: str, run_folder: Path) -> int | None:
@@ -378,9 +437,6 @@ def kill_tree(process: subprocess.Popen) -> None:
 
 
 def run(runs: int, only: str | None) -> None:
-    version = subprocess.run(
-        [CLAUDE, "--version"], capture_output=True, text=True, env=isolated_env()
-    ).stdout.strip()
     RESULTS.parent.mkdir(exist_ok=True)
     for cell, faults, error_style in CELLS:
         if only and cell != only:
@@ -410,20 +466,24 @@ def run(runs: int, only: str | None) -> None:
                 )
                 stdout = (run_folder / "stdout.txt").read_text(encoding="utf-8", errors="replace")
                 stderr = (run_folder / "stderr.txt").read_text(encoding="utf-8", errors="replace")
-                result = result_message(stdout)
                 # Failures of the CLI or the API are not the agent's behaviour, so they are not
-                # recorded, and a later run retries them. A usage limit stops the whole run.
+                # recorded, and a later run retries them. A usage limit or a breach of the
+                # isolation stops the whole run.
+                where = f"{cell} {prompt_id} run {n}"
                 if limit := usage_limit(stdout, stderr):
+                    log_excluded(EXCLUDED, cell, prompt_id, n, f"usage limit: {limit}")
                     sys.exit(
-                        f"Stopping at {cell} {prompt_id} run {n}, not recorded: the usage limit "
-                        f"was reached ({limit}). Run again later to resume."
+                        f"Stopping at {where}, not recorded: the usage limit was reached "
+                        f"({limit}). Run again later to resume."
                     )
+                if breach := isolation_breach(stdout):
+                    log_excluded(EXCLUDED, cell, prompt_id, n, f"isolation breach: {breach}")
+                    sys.exit(f"Stopping at {where}, not recorded: {breach}.")
                 if reason := not_counted(exit_code, stdout):
-                    print(f"{cell} {prompt_id} run {n}: not recorded, {reason}", file=sys.stderr)
+                    log_excluded(EXCLUDED, cell, prompt_id, n, reason)
+                    print(f"{where}: not recorded, {reason}", file=sys.stderr)
                     time.sleep(PAUSE)
                     continue
-                if breach := isolation_breach(stdout):
-                    sys.exit(f"Stopping at {cell} {prompt_id} run {n}, not recorded: {breach}.")
                 calls = run_calls(events)
                 line = {
                     "cell": cell,
@@ -433,10 +493,9 @@ def run(runs: int, only: str | None) -> None:
                     "run": n,
                     "exit_code": exit_code,
                     "agent_cli": "claude-code",
-                    "cli_version": version,
                     "model": AGENT_MODEL,
-                    "served_models": served_models(result),
                     "sampling": SAMPLING,
+                    "effort": EFFORT,
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
                     "gateway_timeout": GATEWAY_TIMEOUT,
@@ -444,14 +503,13 @@ def run(runs: int, only: str | None) -> None:
                     "agent_timeout": AGENT_TIMEOUT,
                     "pause": PAUSE,
                     "tool_policy": TOOL_POLICY,
+                    "agent_flags": AGENT_FLAGS,
                     "started_at": started_at,
                     "tool_outcomes": tool_outcomes(calls),
                     "next_action": next_action(calls),
                     "calls": calls,
                     "alerts": [event for event in events if "alert" in event],
-                    "result_subtype": result["subtype"],
-                    # A run stopped at the turn cap has no answer.
-                    "answer": result["result"] if result["subtype"] == "success" else None,
+                    **run_facts(stdout),
                     "transcript": run_folder.relative_to(REPO).as_posix(),
                     "category": None,
                 }
