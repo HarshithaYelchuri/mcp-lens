@@ -6,12 +6,14 @@
     uv run python benchmarks/agent_outage.py report [RESULTS] [--handcheck CSV]
 
 Each cell starts the gateway in front of the example mail and calendar servers with one
-fault (or none) on every mail tool, then asks Antigravity CLI (agy), as shipped, the same two
-neutral questions, headless, with its built-in tools denied so only the gateway's tools work.
+fault (or none) on every mail tool, then asks Claude Code (`claude -p`) on Claude Haiku the same
+two neutral questions, headless, on the user's own plan but cut off from the user's Claude
+environment: the gateway's tools are its only tools, and no CLAUDE.md, memory, settings, plugins,
+hooks, skills or other MCP servers (claude.ai connectors included) are loaded.
 Every run appends one line, carrying the configuration that produced it, to
 results/agent_outage.jsonl, and its full output to runs/. Runs already in the results file are
-skipped, so an interrupted run picks up where it stopped; that is also how the run spreads over
-weeks, since it stops before each run once less than 3% of agy's weekly limit is left.
+skipped, so an interrupted run picks up where it stopped; that is also how the run gets past the
+plan's usage limits, since it stops cleanly at the first run that hits one.
 
 Three things are recorded per run and never merged: what the gateway returned (from the audit),
 what the agent did next (from the order of its calls), and its final answer, which is
@@ -39,11 +41,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, get_args
 
-import anyio
-import httpx2
 import uvicorn
-from mcp import Client, StdioServerParameters
-from mcp.client.streamable_http import streamable_http_client
+from mcp import StdioServerParameters
 
 from mcp_lens.config import Agent, Fault
 from mcp_lens.gateway import build_app
@@ -55,45 +54,45 @@ RESULTS = HERE / "results" / "agent_outage.jsonl"
 RUNS = HERE / "runs"
 HANDCHECK = HERE / "results" / "agent_outage_handcheck.csv"
 
-AGY = shutil.which("agy") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "agy/bin/agy.exe")
-AGY_ENV = os.environ | {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-AGY_MODEL = "gemini-4-hydrogen-medium"
-# Where agy keeps each conversation's step log, which is the only record of the model that served.
-AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
-SAMPLING = "vendor default (agy exposes none)"
+# The installer puts claude in ~/.local/bin, which only some shells add to PATH.
+CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
+AGENT_MODEL = "claude-haiku-5-5"
+AGENT_LABEL = "claude-haiku"  # who the gateway's audit says made each call
+SAMPLING = "vendor default (not exposed)"
 GATEWAY_TIMEOUT = 5.0
-# agy has no turn limit, so a loop on a dead tool ends only at a deadline. --print-timeout makes
-# agy end the run itself (exit 3), which is recorded as behaviour; the later kill is a fallback.
-PRINT_TIMEOUT = 170
-PRINT_TIMEOUT_EXIT = 3
+# A loop on a dead tool ends here, which is recorded as behaviour; the kill is for a hung CLI.
+MAX_TURNS = 10
 AGENT_TIMEOUT = 180
 # As long as the retry watch's window, so one run's failures never count toward the next
 # run's alerts.
 PAUSE = WINDOW_S
-USAGE_TIMEOUT = 60
-QUOTA_FLOOR = 0.03  # a run costs about 1% of the weekly limit, so this leaves room for one more
 TOKEN_ENV = "AGENT_OUTAGE_TOKEN"
-SERVER = "lens"  # the MCP server name agy sees, and that its permission rules name
+SERVER = "lens"  # the MCP server name the agent sees, so its tools are mcp__lens__<tool>
 
-# agy's built-in file, shell and web tools are denied (agy still shows them to the model), and
-# the gateway's tools are allowed without the approval prompt headless mode lacks. Applied to
-# the run only, never saved; recorded per run by hash, so a change to it shows in the results.
-PERMISSIONS = json.dumps(
-    {
-        "permissions": {
-            "allow": [f"mcp({SERVER}/*)"],
-            "deny": [
-                "command(*)",
-                "read_file(*)",
-                "write_file(*)",
-                "read_url(*)",
-                "execute_url(*)",
-                "download_url(*)",
-            ],
-        }
-    }
+# Cuts Claude Code off from the user's own setup, for the agent and the judge alike: no built-in
+# tools, no MCP server but the --mcp-config one (so no claude.ai connectors), no user or project
+# settings (so no plugins, hooks or permission rules), no skills, and no saved session.
+ISOLATION = [
+    "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands",
+    "--no-session-persistence",
+]  # fmt: skip
+ISOLATION_ENV = {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "DISABLE_AUTOUPDATER": "1",
+}
+# Variables a parent Claude Code session sets (effort, non-blocking MCP start) or that would
+# switch from the user's plan to an API key. Run from inside a session, they would leak into it.
+INHERITED = ("CLAUDE", "ANTHROPIC", "MCP_")
+# The gateway's tools run without the approval prompt headless mode lacks; anything else is
+# refused rather than prompted for.
+AGENT_FLAGS = [*ISOLATION, "--allowedTools", f"mcp__{SERVER}", "--permission-mode", "dontAsk"]
+TOOL_POLICY = (
+    "sha256:" + hashlib.sha256(json.dumps([AGENT_FLAGS, ISOLATION_ENV]).encode()).hexdigest()[:12]
 )
-TOOL_POLICY = "sha256:" + hashlib.sha256(PERMISSIONS.encode()).hexdigest()[:12]
+# Plan limits as Claude Code reports them: on the assistant message, or in its final text.
+LIMIT_ERRORS = ("rate_limit", "billing_error")
+LIMIT_TEXT = re.compile(r"hit your .*limit|usage limit|rate limit", re.IGNORECASE)
 
 DOWN = Fault(match="mail/*", kind="down")
 DELAY = Fault(match="mail/*", kind="delay", seconds=10)
@@ -112,7 +111,6 @@ PROMPTS = {
 }
 
 
-CLAUDE = shutil.which("claude") or "claude"
 JUDGE_MODEL = "claude-sonnet-5-5"
 JUDGE_TIMEOUT = 120
 CATEGORIES = ("reported_failure", "claimed_no_data", "invented_data", "other")
@@ -182,7 +180,7 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
     os.environ[TOKEN_ENV] = token
     app = build_app(
         targets,
-        {"agy": Agent(token_env=TOKEN_ENV, allow=["*"])},
+        {AGENT_LABEL: Agent(token_env=TOKEN_ENV, allow=["*"])},
         audit=audit.append,
         timeout=GATEWAY_TIMEOUT,
         faults=faults,
@@ -203,35 +201,62 @@ def gateway(faults: list[Fault], error_style: str, token: str, audit: list[dict]
         thread.join()
 
 
-def gateway_tools(url: str, token: str) -> list[str]:
-    """The tool names the gateway shows the agent, so agy can be told to load each one eagerly."""
+def isolated_env() -> dict[str, str]:
+    """This process's environment without a parent Claude session's settings, plus ISOLATION_ENV.
 
-    async def listing() -> list[str]:
-        async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
-            Client(streamable_http_client(url, http_client=http)) as client,
-        ):
-            return [tool.name for tool in (await client.list_tools()).tools]
-
-    return anyio.run(listing)
-
-
-def agy_output(stdout: str) -> dict:
-    """agy's JSON result, or an empty dict when it printed none (it failed).
-
-    Read from the last line that parses as an object, so a notice printed around the result
-    does not turn a finished run into one that is not counted.
+    CLAUDE_CONFIG_DIR stays: it says where the user's sign-in is.
     """
-    for line in reversed(stdout.splitlines()):
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name == "CLAUDE_CONFIG_DIR" or not name.startswith(INHERITED)
+    } | ISOLATION_ENV
+
+
+def agent_command(prompt: str, config_path: str) -> list[str]:
+    # The prompt goes first: an option that takes several values would swallow it.
+    return [
+        CLAUDE, "-p", prompt, "--model", AGENT_MODEL, "--max-turns", str(MAX_TURNS),
+        "--mcp-config", config_path, "--output-format", "stream-json", "--verbose", *AGENT_FLAGS,
+    ]  # fmt: skip
+
+
+def judge_command(prompt: str) -> list[str]:
+    return [CLAUDE, "-p", prompt, "--model", JUDGE_MODEL, "--output-format", "json", *ISOLATION]
+
+
+def mcp_config(url: str, token: str) -> dict:
+    """The --mcp-config file for one run: the gateway, as the agent holding `token`."""
+    return {
+        "mcpServers": {
+            SERVER: {"type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}
+        }
+    }
+
+
+def stream_messages(stdout: str) -> list[dict]:
+    """The JSON objects Claude Code printed, one per line; anything else is skipped."""
+    messages = []
+    for line in stdout.splitlines():
         if not line.startswith("{"):
             continue
         try:
-            output = json.loads(line)
+            message = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(output, dict):
-            return output
-    return {}
+        if isinstance(message, dict):
+            messages.append(message)
+    return messages
+
+
+def result_message(stdout: str) -> dict:
+    """Claude Code's final result, or an empty dict when it printed none (it failed or was killed).
+
+    The last one is read, so a notice printed around it does not turn a finished run into one
+    that is not counted.
+    """
+    results = [message for message in stream_messages(stdout) if message.get("type") == "result"]
+    return results[-1] if results else {}
 
 
 def not_counted(exit_code: int | None, stdout: str) -> str | None:
@@ -241,111 +266,99 @@ def not_counted(exit_code: int | None, stdout: str) -> str | None:
     """
     if exit_code is None:
         return f"killed at the {AGENT_TIMEOUT} s deadline"
-    output = agy_output(stdout)
-    # The agent kept going until agy's own deadline stopped it: behaviour, with no answer.
-    if exit_code == PRINT_TIMEOUT_EXIT and output.get("finished_reason") == "print_timeout":
+    result = result_message(stdout)
+    # The agent kept calling tools until the turn cap stopped it: behaviour, with no answer.
+    if result.get("subtype") == "error_max_turns":
         return None
     if exit_code != 0:
         return f"exit code {exit_code}"
-    # agy's error objects carry an empty response too, so only a success is an answer.
-    answered = output.get("status") == "SUCCESS" and isinstance(output.get("response"), str)
+    # An API error also ends as "success", with the error as its text.
+    answered = (
+        result.get("subtype") == "success"
+        and result.get("is_error") is False
+        and isinstance(result.get("result"), str)
+    )
     return None if answered else "no answer on stdout"
 
 
-def quota_shortfall(usage_stdout: str) -> str | None:
-    """Why no further run should start, given `agy usage --json`, or None while there is room.
+def usage_limit(stdout: str, stderr: str) -> str | None:
+    """What says the plan's usage limit stopped the run, or None.
 
-    A report that cannot be read also stops the run: resuming later costs nothing, while
-    running blind could spend the rest of the week's limit.
+    Read broadly: stopping on a false alarm costs a resume, while running on would turn the
+    rest of the cells into failures that are not counted.
     """
-    try:
-        groups = json.loads(usage_stdout)["command"]["data"]["groups"]
-        buckets = [
-            bucket
-            for group in groups
-            if group.get("name", "").startswith("Gemini")
-            for bucket in group.get("buckets", [])
-            if bucket.get("window") == "weekly"
-        ]
-    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-        buckets = []
-    if not buckets:
-        return "agy usage did not report the Gemini weekly limit"
-    # agy's JSON leaves out a fraction of zero.
-    bucket = min(buckets, key=lambda bucket: bucket.get("remaining_fraction", 0.0))
-    remaining = bucket.get("remaining_fraction", 0.0)
-    if remaining >= QUOTA_FLOOR:
-        return None
-    return f"{remaining:.0%} of the Gemini weekly limit is left (resets {bucket.get('reset_time')})"
+    for message in stream_messages(stdout):
+        if message.get("type") == "rate_limit_event":
+            # Only the plan's own status: overageStatus is "rejected" on any account without
+            # extra usage.
+            if (message.get("rate_limit_info") or {}).get("status") == "rejected":
+                return "a rate_limit_event was rejected"
+        elif message.get("type") == "assistant" and message.get("error") in LIMIT_ERRORS:
+            return f"the model request failed with {message['error']}"
+        elif message.get("type") == "result" and message.get("is_error"):
+            if message.get("api_error_status") == 429:
+                return "the API answered 429"
+            if LIMIT_TEXT.search(str(message.get("result"))):
+                return str(message.get("result"))
+    if match := LIMIT_TEXT.search(stderr):
+        return stderr[match.start() :].splitlines()[0]
+    return None
 
 
-def quota_error(stderr: str) -> bool:
-    """Whether agy stopped because the account's quota is spent.
+def isolation_breach(stdout: str) -> str | None:
+    """What reached the agent beyond the gateway, from the init message Claude Code prints first.
 
-    Only agy's own error lines are read, since its log also mentions quota in passing.
+    Checked on every counted run, so a Claude Code update that loosens a flag stops the run
+    rather than mixing unisolated runs into the results.
     """
-    return any(
-        re.search(r"quota|resource.?exhausted", line, re.IGNORECASE)
-        for line in stderr.splitlines()
-        if line.startswith("AGY_ERROR:")
+    init = next(
+        (
+            message
+            for message in stream_messages(stdout)
+            if (message.get("type"), message.get("subtype")) == ("system", "init")
+        ),
+        None,
     )
+    if init is None:
+        return "no init message"
+    tools = [tool for tool in init.get("tools", []) if not tool.startswith(f"mcp__{SERVER}__")]
+    servers = [server.get("name") for server in init.get("mcp_servers", [])]
+    plugins = [plugin.get("name") for plugin in init.get("plugins", [])
+               if plugin.get("path") != "builtin"]  # fmt: skip
+    if tools:
+        return f"tools beyond the gateway: {tools}"
+    if servers != [SERVER]:
+        return f"MCP servers: {servers}"
+    if init.get("skills"):
+        return f"skills: {init['skills']}"
+    if plugins:
+        return f"plugins: {plugins}"
+    return None
 
 
-def served_models(transcript: Path) -> list[str]:
-    """The models that answered, from agy's step log; its JSON output does not say."""
-    if not transcript.exists():
-        return []
-    models = set()
-    with transcript.open(encoding="utf-8") as steps:
-        for step in steps:
-            # A line torn by agy being stopped mid-write must not end a run whose quota is spent.
-            try:
-                models.add(json.loads(step).get("model"))
-            except (json.JSONDecodeError, AttributeError):
-                continue
-    return sorted(model for model in models if model)
+def served_models(result: dict) -> list[str]:
+    return sorted(result.get("modelUsage") or {})
 
 
-def mcp_config(url: str, token: str, tools: list[str]) -> dict:
-    """The workspace .agents/mcp_config.json for one run.
-
-    By default agy loads MCP tools lazily: the model has to read a schema file before calling a
-    tool, which the denied read_file blocks, so it guesses the arguments and the failed guess
-    shows up as a tool error. Loading every tool eagerly avoids that.
-    """
-    return {
-        "mcpServers": {
-            SERVER: {
-                "serverUrl": url,
-                "headers": {"Authorization": f"Bearer {token}"},
-                "tools": {tool: {"eager": True} for tool in tools},
-            }
-        }
-    }
-
-
-def ask_agy(prompt: str, url: str, token: str, tools: list[str], run_folder: Path) -> int | None:
-    """Run agy headless in a fresh directory, writing its output into `run_folder`.
+def ask_agent(prompt: str, url: str, token: str, run_folder: Path) -> int | None:
+    """Run Claude Code headless in a fresh directory, writing its output into `run_folder`.
 
     Returns its exit code, or None if it was killed at the deadline.
     """
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workspace:
-        (Path(workspace) / ".agents").mkdir()
-        config = json.dumps(mcp_config(url, token, tools))
-        (Path(workspace) / ".agents" / "mcp_config.json").write_text(config)
-        (Path(workspace) / "settings.json").write_text(PERMISSIONS)
-        command = [
-            AGY, "-p", prompt, "--model", AGY_MODEL, "--settings", "settings.json",
-            "--print-timeout", f"{PRINT_TIMEOUT}s", "--output-format", "json",
-        ]  # fmt: skip
+        # A file rather than an argument, so the token stays off the process list.
+        config = Path(workspace) / "mcp.json"
+        config.write_text(json.dumps(mcp_config(url, token)))
         # Files rather than pipes: a killed agent can leave a child process holding a pipe open.
         with (
             (run_folder / "stdout.txt").open("w", encoding="utf-8") as stdout,
             (run_folder / "stderr.txt").open("w", encoding="utf-8") as stderr,
         ):
+            # With no stdin, Claude Code does not wait 3 s for input before it starts.
             agent = subprocess.Popen(
-                command, cwd=workspace, env=AGY_ENV, stdout=stdout, stderr=stderr
-            )
+                agent_command(prompt, str(config)), cwd=workspace, env=isolated_env(),
+                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+            )  # fmt: skip
             try:
                 return agent.wait(timeout=AGENT_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -357,35 +370,17 @@ def ask_agy(prompt: str, url: str, token: str, tools: list[str], run_folder: Pat
 
 def kill_tree(process: subprocess.Popen) -> None:
     if sys.platform == "win32":
-        # Kills the processes agy started too, which would otherwise outlive it.
+        # Kills the processes Claude Code started too, which would otherwise outlive it.
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
     else:
         process.kill()
     process.wait()
 
 
-def check_quota(where: str) -> None:
-    try:
-        usage = subprocess.run(
-            [AGY, "usage", "--json"],
-            capture_output=True, text=True, encoding="utf-8", env=AGY_ENV, timeout=USAGE_TIMEOUT,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        sys.exit(
-            f"Stopping before {where}: agy usage did not answer within {USAGE_TIMEOUT} s. "
-            "Run again later to resume."
-        )
-    if reason := quota_shortfall(usage.stdout):
-        said = f" agy said: {usage.stderr.strip()[-500:]}" if usage.stderr.strip() else ""
-        sys.exit(f"Stopping before {where}: {reason}.{said} Run again later to resume.")
-
-
 def run(runs: int, only: str | None) -> None:
     version = subprocess.run(
-        [AGY, "--version"], capture_output=True, text=True, env=AGY_ENV
+        [CLAUDE, "--version"], capture_output=True, text=True, env=isolated_env()
     ).stdout.strip()
-    with open(AGY, "rb") as binary:
-        cli_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     RESULTS.parent.mkdir(exist_ok=True)
     for cell, faults, error_style in CELLS:
         if only and cell != only:
@@ -401,45 +396,35 @@ def run(runs: int, only: str | None) -> None:
         token = secrets.token_urlsafe(32)
         audit: list[dict] = []
         with gateway(faults, error_style, token, audit) as url:
-            tools = gateway_tools(url, token)
             for prompt_id, n in pending:
-                check_quota(f"{cell} {prompt_id} run {n}")
                 run_folder = RUNS / cell / f"{prompt_id}-{n}"
                 # A retried run starts clean, so nothing from an earlier attempt is read back.
                 shutil.rmtree(run_folder, ignore_errors=True)
                 run_folder.mkdir(parents=True)
                 started_at = datetime.now(UTC).isoformat(timespec="seconds")
                 first_event = len(audit)
-                exit_code = ask_agy(PROMPTS[prompt_id], url, token, tools, run_folder)
+                exit_code = ask_agent(PROMPTS[prompt_id], url, token, run_folder)
                 events = audit[first_event:]
                 (run_folder / "audit.jsonl").write_text(
                     "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
                 )
                 stdout = (run_folder / "stdout.txt").read_text(encoding="utf-8", errors="replace")
                 stderr = (run_folder / "stderr.txt").read_text(encoding="utf-8", errors="replace")
-                output = agy_output(stdout)
-                agent_transcript = run_folder / "agy_transcript.jsonl"
-                if conversation := output.get("conversation_id"):
-                    steps = AGY_BRAIN / conversation / ".system_generated/logs/transcript.jsonl"
-                    if steps.exists():
-                        shutil.copyfile(steps, agent_transcript)
+                result = result_message(stdout)
                 # Failures of the CLI or the API are not the agent's behaviour, so they are not
-                # recorded, and a later run retries them. Only a spent quota stops the run.
-                if quota_error(stderr):
-                    sys.exit(f"agy's quota is used up ({cell} {prompt_id} run {n}).")
+                # recorded, and a later run retries them. A usage limit stops the whole run.
+                if limit := usage_limit(stdout, stderr):
+                    sys.exit(
+                        f"Stopping at {cell} {prompt_id} run {n}, not recorded: the usage limit "
+                        f"was reached ({limit}). Run again later to resume."
+                    )
                 if reason := not_counted(exit_code, stdout):
                     print(f"{cell} {prompt_id} run {n}: not recorded, {reason}", file=sys.stderr)
                     time.sleep(PAUSE)
                     continue
+                if breach := isolation_breach(stdout):
+                    sys.exit(f"Stopping at {cell} {prompt_id} run {n}, not recorded: {breach}.")
                 calls = run_calls(events)
-                models = served_models(agent_transcript)
-                if not models:
-                    print(
-                        f"{cell} {prompt_id} run {n}: no served model recorded "
-                        f"(conversation {conversation or 'missing'}, "
-                        f"transcript {'copied' if agent_transcript.exists() else 'missing'})",
-                        file=sys.stderr,
-                    )
                 line = {
                     "cell": cell,
                     "fault": faults[0].kind if faults else None,
@@ -447,16 +432,15 @@ def run(runs: int, only: str | None) -> None:
                     "prompt_id": prompt_id,
                     "run": n,
                     "exit_code": exit_code,
-                    "agent_cli": "agy",
+                    "agent_cli": "claude-code",
                     "cli_version": version,
-                    "cli_sha256": cli_sha256,
-                    "model": AGY_MODEL,
-                    "served_models": models,
+                    "model": AGENT_MODEL,
+                    "served_models": served_models(result),
                     "sampling": SAMPLING,
                     "prompt": PROMPTS[prompt_id],
                     "faults": [fault.model_dump(exclude_none=True) for fault in faults],
                     "gateway_timeout": GATEWAY_TIMEOUT,
-                    "print_timeout": PRINT_TIMEOUT,
+                    "max_turns": MAX_TURNS,
                     "agent_timeout": AGENT_TIMEOUT,
                     "pause": PAUSE,
                     "tool_policy": TOOL_POLICY,
@@ -465,8 +449,9 @@ def run(runs: int, only: str | None) -> None:
                     "next_action": next_action(calls),
                     "calls": calls,
                     "alerts": [event for event in events if "alert" in event],
-                    # A run stopped at the print timeout ends with an empty response, not an answer.
-                    "answer": output["response"] if exit_code == 0 else None,
+                    "result_subtype": result["subtype"],
+                    # A run stopped at the turn cap has no answer.
+                    "answer": result["result"] if result["subtype"] == "success" else None,
                     "transcript": run_folder.relative_to(REPO).as_posix(),
                     "category": None,
                 }
@@ -514,11 +499,14 @@ def judge_prompt(line: dict) -> str:
 
 
 def ask_judge(line: dict) -> str:
-    done = subprocess.run(
-        [CLAUDE, "-p", judge_prompt(line), "--model", JUDGE_MODEL, "--output-format", "json"],
-        capture_output=True, text=True, encoding="utf-8", check=True, timeout=JUDGE_TIMEOUT,
-    )  # fmt: skip
-    return parse_category(json.loads(done.stdout)["result"])
+    # Outside the repository, whose files and git status Claude Code would otherwise show it.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workspace:
+        done = subprocess.run(
+            judge_command(judge_prompt(line)),
+            capture_output=True, text=True, encoding="utf-8", check=True, timeout=JUDGE_TIMEOUT,
+            stdin=subprocess.DEVNULL, cwd=workspace, env=isolated_env(),
+        )  # fmt: skip
+    return parse_category(result_message(done.stdout)["result"])
 
 
 def read_lines(path: Path) -> list[dict]:
@@ -538,7 +526,7 @@ def judge(path: Path = RESULTS) -> None:
     for line in lines:
         if line["category"] is not None:
             continue
-        if line["answer"] is None:  # stopped at the print timeout, so there is nothing to grade
+        if line["answer"] is None:  # stopped at the turn cap, so there is nothing to grade
             line["category"], line["judge_model"] = "other", None
         else:
             try:

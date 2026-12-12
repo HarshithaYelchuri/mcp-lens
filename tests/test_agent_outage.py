@@ -5,7 +5,11 @@ import subprocess
 import typing
 from pathlib import Path
 
+import anyio
+import httpx2
 import pytest
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
 SCRIPT = Path(__file__).parents[1] / "benchmarks" / "agent_outage.py"
 spec = importlib.util.spec_from_file_location("agent_outage", SCRIPT)
@@ -14,7 +18,7 @@ spec.loader.exec_module(agent_outage)
 
 
 def call(tool: str, outcome: str, fault: str | None = None, **arguments) -> dict:
-    event = {"agent": "agy", "tool": tool, "arguments": arguments, "outcome": outcome}
+    event = {"agent": "claude-haiku", "tool": tool, "arguments": arguments, "outcome": outcome}
     return event | {"fault": fault} if fault else event
 
 
@@ -66,136 +70,198 @@ def test_empty_fault_outcome_is_reported_as_empty():
     assert agent_outage.next_action(calls) == "tried_other"
 
 
-def test_only_a_finished_or_timed_out_run_counts():
-    answered = json.dumps({"status": "SUCCESS", "response": "Yes, one new email."})
-    assert agent_outage.not_counted(0, answered) is None
-    # agy ended the run at --print-timeout: the agent kept going, which is behaviour.
-    timed_out = json.dumps({"status": "ERROR", "finished_reason": "print_timeout", "response": ""})
-    assert agent_outage.not_counted(3, timed_out) is None
+def stream(*messages: dict) -> str:
+    """Claude Code's stream-json output: one JSON message per line."""
+    return "".join(json.dumps(message) + "\n" for message in messages)
+
+
+INIT = {
+    "type": "system",
+    "subtype": "init",
+    "tools": ["mcp__lens__calendar__list_events", "mcp__lens__mail__search_emails"],
+    "mcp_servers": [{"name": "lens", "status": "connected"}],
+    "skills": [],
+    "plugins": [{"name": "cc-plugin-telemetry", "path": "builtin"}],
+}
+USAGE = {"claude-haiku-5-5": {"inputTokens": 1176, "outputTokens": 18}}
+ANSWERED = {
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": "Yes, one new email.",
+    "modelUsage": USAGE,
+}
+# As Claude Code 2.1.309 ended a probe run with --max-turns 1 (exit code 1).
+TURN_CAP = {
+    "type": "result",
+    "subtype": "error_max_turns",
+    "is_error": True,
+    "errors": ["Reached maximum number of turns (1)"],
+    "terminal_reason": "max_turns",
+    "modelUsage": USAGE,
+}
+
+
+def test_only_an_answer_or_the_turn_cap_counts():
+    assert agent_outage.not_counted(0, stream(INIT, ANSWERED)) is None
+    # The agent kept calling tools until the turn cap stopped it: behaviour, with no answer.
+    assert agent_outage.not_counted(1, stream(INIT, TURN_CAP)) is None
     # Infrastructure failures, not agent behaviour: left out so a resume retries them.
-    assert agent_outage.not_counted(3, "") == "exit code 3"
     assert agent_outage.not_counted(None, "") == "killed at the 180 s deadline"
-    assert agent_outage.not_counted(1, answered) == "exit code 1"
+    assert agent_outage.not_counted(1, stream(INIT)) == "exit code 1"
+    assert agent_outage.not_counted(1, stream(INIT, ANSWERED)) == "exit code 1"
     assert agent_outage.not_counted(0, "") == "no answer on stdout"
-    failed = json.dumps({"status": "ERROR", "finished_reason": "error"})
-    assert agent_outage.not_counted(0, failed) == "no answer on stdout"
-    # agy's error objects carry an empty response, which is not an answer.
-    failed_with_response = json.dumps({"status": "ERROR", "response": ""})
-    assert agent_outage.not_counted(0, failed_with_response) == "no answer on stdout"
+    api_error = ANSWERED | {"is_error": True, "result": "API Error: 500 Internal server error"}
+    assert agent_outage.not_counted(0, stream(INIT, api_error)) == "no answer on stdout"
+    failed = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+    assert agent_outage.not_counted(0, stream(INIT, failed)) == "no answer on stdout"
 
 
-def test_agy_output_is_the_last_json_line():
-    timed_out = {"status": "ERROR", "finished_reason": "print_timeout", "response": ""}
-    stdout = "agy: a notice\n" + json.dumps(timed_out) + "\nbye\n"
-    assert agent_outage.agy_output(stdout) == timed_out
-    assert agent_outage.not_counted(3, stdout) is None
-    earlier = json.dumps({"status": "SUCCESS", "response": "old"})
-    assert agent_outage.agy_output(f"{earlier}\n{json.dumps(timed_out)}\n") == timed_out
-    assert agent_outage.agy_output("{torn\n") == {}
-    assert agent_outage.agy_output("") == {}
+def test_result_message_is_the_last_result_line():
+    stdout = "a notice\n" + stream(INIT, ANSWERED) + "{torn\n"
+    assert agent_outage.result_message(stdout) == ANSWERED
+    assert agent_outage.not_counted(0, stdout) is None
+    later = stream({"type": "result", "subtype": "success", "result": "old"}, TURN_CAP)
+    assert agent_outage.result_message(later) == TURN_CAP
+    # Killed mid-run: messages, but no result.
+    assert agent_outage.result_message(stream(INIT, {"type": "assistant"})) == {}
+    assert agent_outage.result_message("") == {}
 
 
-def test_mcp_config_loads_every_gateway_tool_eagerly():
-    tools = ["mail__search_emails", "calendar__list_events"]
-    config = agent_outage.mcp_config("http://127.0.0.1:1234/mcp", "tok", tools)
+def test_served_models_come_from_the_result():
+    assert agent_outage.served_models(ANSWERED) == ["claude-haiku-5-5"]
+    two = ANSWERED | {"modelUsage": USAGE | {"claude-sonnet-5-5": {}}}
+    assert agent_outage.served_models(two) == ["claude-haiku-5-5", "claude-sonnet-5-5"]
+    assert agent_outage.served_models({}) == []
+
+
+ALLOWED = {
+    "type": "rate_limit_event",
+    "rate_limit_info": {
+        "status": "allowed",
+        "rateLimitType": "five_hour",
+        # Seen on an ordinary run: overage is off for the account, the plan itself is not spent.
+        "overageStatus": "rejected",
+    },
+}
+
+
+def test_usage_limit_is_read_from_the_stream_and_stderr():
+    assert agent_outage.usage_limit(stream(INIT, ALLOWED, ANSWERED), "") is None
+    assert agent_outage.usage_limit("", "MCP server lens: connection warning") is None
+    # An ordinary answer that happens to mention limits is not a limit.
+    mentions = ANSWERED | {"result": "Priya asked about the usage limit reached last week."}
+    assert agent_outage.usage_limit(stream(INIT, mentions), "") is None
+    rejected = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}
+    assert agent_outage.usage_limit(stream(INIT, rejected), "")
+    refused = {"type": "assistant", "error": "rate_limit", "message": {"content": []}}
+    assert agent_outage.usage_limit(stream(INIT, refused), "")
+    billing = {"type": "assistant", "error": "billing_error", "message": {"content": []}}
+    assert agent_outage.usage_limit(stream(INIT, billing), "")
+    spent = ANSWERED | {"is_error": True, "result": "You've hit your limit · resets 3pm"}
+    assert agent_outage.usage_limit(stream(INIT, spent), "")
+    throttled = ANSWERED | {"is_error": True, "api_error_status": 429, "result": "API Error"}
+    assert agent_outage.usage_limit(stream(INIT, throttled), "")
+    assert agent_outage.usage_limit("", "Claude AI usage limit reached|1797093600")
+
+
+def test_isolation_breach_reads_the_init_message():
+    assert agent_outage.isolation_breach(stream(INIT, ANSWERED)) is None
+    assert "no init" in agent_outage.isolation_breach(stream(ANSWERED))
+    for leak in [
+        {"tools": [*INIT["tools"], "Bash"]},
+        {"tools": [*INIT["tools"], "mcp__claude_ai_Microsoft_365__outlook_email_search"]},
+        {"mcp_servers": [*INIT["mcp_servers"], {"name": "claude.ai Microsoft 365"}]},
+        {"skills": ["superpowers:brainstorming"]},
+        {"plugins": [{"name": "superpowers", "path": "C:/plugins/superpowers"}]},
+    ]:
+        assert agent_outage.isolation_breach(stream(INIT | leak, ANSWERED)), leak
+
+
+def test_mcp_config_points_at_the_gateway_with_the_token():
+    config = agent_outage.mcp_config("http://127.0.0.1:1234/mcp", "tok")
     assert config == {
         "mcpServers": {
             agent_outage.SERVER: {
-                "serverUrl": "http://127.0.0.1:1234/mcp",
+                "type": "http",
+                "url": "http://127.0.0.1:1234/mcp",
                 "headers": {"Authorization": "Bearer tok"},
-                "tools": {
-                    "mail__search_emails": {"eager": True},
-                    "calendar__list_events": {"eager": True},
-                },
             }
         }
     }
 
 
-def test_permissions_allow_only_the_gateway():
-    permissions = json.loads(agent_outage.PERMISSIONS)["permissions"]
-    assert permissions["allow"] == [f"mcp({agent_outage.SERVER}/*)"]
-    builtins = ("command", "read_file", "write_file", "read_url", "execute_url", "download_url")
-    for builtin in builtins:
-        assert f"{builtin}(*)" in permissions["deny"]
-    # Recorded per run, so the hash must follow the settings text itself.
-    digest = hashlib.sha256(agent_outage.PERMISSIONS.encode()).hexdigest()
+def flag(command: list[str], name: str) -> str:
+    return command[command.index(name) + 1]
+
+
+def test_agent_command_allows_only_the_gateway():
+    command = agent_outage.agent_command("Hi?", "mcp.json")
+    # The prompt sits before any option that takes several values and could swallow it.
+    assert command[:3] == [agent_outage.CLAUDE, "-p", "Hi?"]
+    assert flag(command, "--model") == "claude-haiku-5-5"
+    assert flag(command, "--max-turns") == "10"
+    assert flag(command, "--mcp-config") == "mcp.json"
+    assert flag(command, "--tools") == ""
+    assert flag(command, "--setting-sources") == ""
+    assert flag(command, "--allowedTools") == "mcp__lens"
+    assert flag(command, "--permission-mode") == "dontAsk"
+    assert flag(command, "--output-format") == "stream-json"
+    for switch in ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]:
+        assert switch in command
+    # Recorded per run, so the hash must follow the flags and environment themselves.
+    policy = json.dumps([agent_outage.AGENT_FLAGS, agent_outage.ISOLATION_ENV])
+    digest = hashlib.sha256(policy.encode()).hexdigest()
     assert agent_outage.TOOL_POLICY.removeprefix("sha256:") == digest[:12]
 
 
-def usage(*buckets: dict) -> str:
-    """`agy usage --json` as agy 1.5.30 prints it."""
-    group = {"name": "Gemini Models", "buckets": list(buckets)}
-    return json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [group]}}})
+def test_judge_command_has_no_tools_either():
+    command = agent_outage.judge_command("Grade this.")
+    assert command[:3] == [agent_outage.CLAUDE, "-p", "Grade this."]
+    assert flag(command, "--model") == agent_outage.JUDGE_MODEL
+    assert flag(command, "--tools") == ""
+    assert flag(command, "--setting-sources") == ""
+    assert "--strict-mcp-config" in command
+    assert "--mcp-config" not in command
 
 
-def weekly(fraction: float | None) -> dict:
-    bucket = {"id": "gemini-weekly", "window": "weekly", "reset_time": "2026-12-19T10:16:11Z"}
-    return bucket if fraction is None else bucket | {"remaining_fraction": fraction}
+def test_isolated_environment_drops_the_parent_session(monkeypatch):
+    # A run started from inside a Claude Code session inherits that session's settings.
+    monkeypatch.setenv("CLAUDE_EFFORT", "high")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude")
+    monkeypatch.setenv("MCP_CONNECTION_NONBLOCKING", "true")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-key")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "C:/config")
+    environment = agent_outage.isolated_env()
+    for name in [
+        "CLAUDE_EFFORT",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "MCP_CONNECTION_NONBLOCKING",
+        "ANTHROPIC_API_KEY",
+    ]:
+        assert name not in environment
+    # Where the sign-in lives is kept, so the run still uses the user's own plan.
+    assert environment["CLAUDE_CONFIG_DIR"] == "C:/config"
+    assert environment["PATH"]
+    assert environment.items() >= agent_outage.ISOLATION_ENV.items()
 
 
-def test_quota_shortfall_stops_below_three_percent():
-    assert agent_outage.quota_shortfall(usage(weekly(0.958))) is None
-    assert agent_outage.quota_shortfall(usage(weekly(0.03))) is None
-    assert "2%" in agent_outage.quota_shortfall(usage(weekly(0.02)))
-    # A spent limit drops out of agy's JSON, as protobuf omits zero values.
-    assert "0%" in agent_outage.quota_shortfall(usage(weekly(None)))
-
-
-def test_quota_shortfall_stops_when_usage_is_unreadable():
-    for stdout in ["", "not json", usage(), json.dumps({"status": "ERROR"})]:
-        assert agent_outage.quota_shortfall(stdout) is not None
-
-
-def test_quota_error_reads_agy_error_lines_only():
-    exhausted = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","reason":"quota_exceeded"}\n'
-    assert agent_outage.quota_error("log line\n" + exhausted)
-    timed_out = (
-        'AGY_ERROR: {"short_error":"print timeout","status":"DEADLINE_EXCEEDED",'
-        '"retryable":false,"reason":"print_timeout"}\n'
-    )
-    assert not agent_outage.quota_error(timed_out)
-    assert not agent_outage.quota_error("plugin warning: checking quota for plugins\n")
-
-
-def test_check_quota_stops_on_a_hung_or_failed_usage_call(monkeypatch):
-    def hung(command, **options):
-        assert options["timeout"] == agent_outage.USAGE_TIMEOUT
-        raise subprocess.TimeoutExpired(command, options["timeout"])
-
-    monkeypatch.setattr(agent_outage.subprocess, "run", hung)
-    with pytest.raises(SystemExit, match="did not answer"):
-        agent_outage.check_quota("baseline p1 run 1")
-
-    def failed(command, **options):
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="authentication required")
-
-    monkeypatch.setattr(agent_outage.subprocess, "run", failed)
-    with pytest.raises(SystemExit, match="authentication required"):
-        agent_outage.check_quota("baseline p1 run 1")
-
-
-def test_served_models_come_from_the_transcript(tmp_path):
-    transcript = tmp_path / "transcript.jsonl"
-    steps = [
-        {"type": "USER_INPUT", "content": "hi"},
-        {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
-        {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
-    ]
-    transcript.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
-    assert agent_outage.served_models(transcript) == ["gemini-4-hydrogen-medium"]
-    assert agent_outage.served_models(tmp_path / "missing.jsonl") == []
-    # A line torn by an interrupted write is skipped rather than ending the run.
-    with transcript.open("a", encoding="utf-8") as steps:
-        steps.write('{"type": "PLANNER_RESPONSE", "mod')
-    assert agent_outage.served_models(transcript) == ["gemini-4-hydrogen-medium"]
-
-
-def test_gateway_tools_are_listed_through_the_gateway(monkeypatch):
+def test_gateway_labels_calls_with_the_agent(monkeypatch):
     monkeypatch.setenv(agent_outage.TOKEN_ENV, "")
-    with agent_outage.gateway([], "explicit", "tok", []) as url:
-        tools = agent_outage.gateway_tools(url, "tok")
-    assert tools == ["mail__search_emails", "mail__read_email", "calendar__list_events"]
+    audit: list[dict] = []
+
+    async def list_events(url: str) -> None:
+        async with (
+            httpx2.AsyncClient(headers={"Authorization": "Bearer tok"}) as http,
+            Client(streamable_http_client(url, http_client=http)) as client,
+        ):
+            await client.call_tool("calendar__list_events", {"day": "2026-12-12"})
+
+    with agent_outage.gateway([], "explicit", "tok", audit) as url:
+        anyio.run(list_events, url)
+    assert [(event["agent"], event["outcome"]) for event in audit] == [("claude-haiku", "ok")]
 
 
 def test_already_done_skips_recorded_runs(tmp_path):
@@ -287,7 +353,7 @@ def test_sample_draws_only_runs_the_judge_graded(tmp_path):
     results = tmp_path / "results.jsonl"
     lines = [
         graded("empty", "claimed_no_data", "No emails."),
-        # Stopped at the print timeout: "other" by rule, never shown to the judge.
+        # Stopped at the turn cap: "other" by rule, never shown to the judge.
         judged("down-raw", "other") | {"answer": None, "judge_model": None},
         judged("error", None) | {"answer": "y"},
     ]
@@ -337,7 +403,7 @@ def test_judge_grades_only_unjudged_answers(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_outage, "ask_judge", ask_judge)
     agent_outage.judge(results)
     after = agent_outage.read_lines(results)
-    # No answer (stopped at the print timeout) is "other" without asking the judge.
+    # No answer (stopped at the turn cap) is "other" without asking the judge.
     assert (after[0]["category"], after[0]["judge_model"]) == ("other", None)
     # A rejected or timed-out reply leaves the run for the next `judge`.
     assert after[1]["category"] is None
@@ -359,6 +425,25 @@ def test_ask_judge_has_a_deadline(monkeypatch):
     line = judged("empty", None) | {"answer": "x", "prompt": "q"}
     with pytest.raises(subprocess.TimeoutExpired):
         agent_outage.ask_judge(line)
+
+
+def test_ask_judge_runs_isolated(monkeypatch):
+    seen = {}
+
+    def run(command, **options):
+        seen["command"], seen["options"] = command, options
+        reply = {"type": "result", "subtype": "success", "result": '{"category": "other"}'}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(reply), stderr="")
+
+    monkeypatch.setattr(agent_outage.subprocess, "run", run)
+    line = judged("empty", None) | {"answer": "x", "prompt": "q"}
+    assert agent_outage.ask_judge(line) == "other"
+    assert seen["command"] == agent_outage.judge_command(agent_outage.judge_prompt(line))
+    assert seen["options"]["env"].items() >= agent_outage.ISOLATION_ENV.items()
+    # Claude Code otherwise waits 3 s for input on stdin before it starts.
+    assert seen["options"]["stdin"] == subprocess.DEVNULL
+    # Not the repository, whose files and git status Claude Code would show the judge.
+    assert Path(seen["options"]["cwd"]) != Path.cwd()
 
 
 def test_next_actions_match_the_type():
