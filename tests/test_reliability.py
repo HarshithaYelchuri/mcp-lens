@@ -91,7 +91,7 @@ def mail_trail(audit_events: list[dict]) -> list[str]:
     for event in audit_events:
         if event.get("upstream") == "mail":
             trail.append(event["state"])
-        elif event.get("tool", "").startswith("mail__"):
+        elif "outcome" in event and event.get("tool", "").startswith("mail__"):
             trail.append(event["outcome"])
     return trail
 

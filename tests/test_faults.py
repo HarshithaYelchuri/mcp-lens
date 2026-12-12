@@ -26,7 +26,7 @@ def with_faults(*faults: Fault, **rest) -> dict:
 
 
 def calls(audit_events: list[dict]) -> list[dict]:
-    return [event for event in audit_events if "agent" in event]
+    return [event for event in audit_events if "agent" in event and "outcome" in event]
 
 
 def unavailable(upstream: str, reason: str) -> str:
@@ -243,3 +243,19 @@ async def test_raw_error_style_raises_connection_closed_for_a_real_outage(connec
 
     assert raised.value.code == CONNECTION_CLOSED
     assert calls(audit_events)[0]["outcome"] == "unavailable"
+
+
+@pytest.mark.parametrize("options", [DOWN_DELETES], indirect=True)
+async def test_retry_storm_alert_reaches_the_audit_trail(connect, audit_events):
+    async with connect("admin-secret") as admin:
+        for _ in range(3):
+            await admin.call_tool("notes__delete_note", {"title": "x"})
+
+    (alert,) = [event for event in audit_events if "alert" in event]
+    assert (alert["alert"], alert["agent"], alert["tool"], alert["calls"]) == (
+        "retry_storm",
+        "admin",
+        "notes__delete_note",
+        3,
+    )
+    assert alert["time"]

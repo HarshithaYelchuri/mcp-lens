@@ -35,6 +35,7 @@ from starlette.applications import Starlette
 
 from mcp_lens.config import Agent, Fault, find_fault
 from mcp_lens.detect import scan_result, scan_tool
+from mcp_lens.retries import RetryWatch
 from mcp_lens.upstreams import COOLDOWN, DEFAULT_TIMEOUT, Connection, Target, Unavailable
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,15 @@ def _build_server(
     faults: Sequence[Fault],
     error_style: str,
 ) -> Server[Upstreams]:
+    watch = RetryWatch()
+    record = audit
+
+    def audit(event: dict[str, Any]) -> None:
+        record(event)
+        # Alert-only: the call has already happened and is never held back for this.
+        for alert in watch.observe(event, time.monotonic()):
+            record({"time": _now()} | alert)
+
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
         connections = {
