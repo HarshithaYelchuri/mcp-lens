@@ -28,6 +28,7 @@ class RetryWatch:
     def observe(self, event: Mapping[str, Any], now: float) -> list[dict[str, Any]]:
         if not {"agent", "tool", "outcome"} <= event.keys() or event["outcome"] in NOT_FAILURES:
             return []
+        self._forget_stale(now)
         agent, tool = event["agent"], event["tool"]
         arguments = json.dumps(event.get("arguments") or {}, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(arguments.encode()).hexdigest()
@@ -49,6 +50,13 @@ class RetryWatch:
                     }
                 )
         return alerts
+
+    def _forget_stale(self, now: float) -> None:
+        # Otherwise a key seen once, such as an exact call with unique arguments, is kept forever.
+        stale = [key for key, times in self._failures.items() if times[-1] <= now - WINDOW_S]
+        for key in stale:
+            del self._failures[key]
+            self._alerted.discard(key)
 
     def _record(self, key: Hashable, now: float) -> int:
         times = self._failures.setdefault(key, deque())

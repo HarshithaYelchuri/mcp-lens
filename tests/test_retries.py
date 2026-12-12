@@ -90,3 +90,18 @@ def test_different_agents_are_tracked_separately():
 def test_events_that_are_not_calls_are_ignored():
     state = {"upstream": "x", "state": "down", "reason": "r"}
     assert feed(RetryWatch(), *[(state, n) for n in range(10)]) == []
+
+
+def test_keys_are_forgotten_once_their_window_is_empty():
+    watch = RetryWatch()
+    feed(watch, *[(call(arguments={"n": n}), n * 0.01) for n in range(100)])
+    assert len(watch._failures) > 100
+
+    # One late failure sweeps the stale keys; only its own two keys remain.
+    watch.observe(call(arguments={"n": "late"}), 1000)
+    assert len(watch._failures) == 2
+    assert watch._alerted == set()
+
+    late = call(arguments={"n": "late"})
+    later = feed(watch, (late, 1001), (late, 1002))
+    assert kinds(later) == ["retry_storm"]
