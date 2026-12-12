@@ -32,6 +32,9 @@ from mcp.server.context import ServerRequestContext
 from mcp_types import CONNECTION_CLOSED, INVALID_PARAMS, INVALID_REQUEST, REQUEST_TIMEOUT
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from mcp_lens.config import Agent, Fault, find_fault
 from mcp_lens.detect import scan_result, scan_tool
@@ -75,15 +78,27 @@ def build_app(
     `error_style="raw"` an outage is raised as a protocol error instead of an explicit result.
     """
     deadlines = {name: (timeouts or {}).get(name, timeout) for name in targets}
-    return _build_server(
-        targets, agents, audit, deadlines, cooldown, faults, error_style
+    tokens = _AgentTokens(agents)
+    live: Upstreams = {}
+    app = _build_server(
+        targets, agents, audit, deadlines, cooldown, faults, error_style, live
     ).streamable_http_app(
         host=host,
-        token_verifier=_AgentTokens(agents),
+        token_verifier=tokens,
         # The SDK only enables bearer auth alongside OAuth settings. Tokens here are static,
         # so there is no authorization server to advertise and the issuer is never served.
         auth=AuthSettings(issuer_url=AnyHttpUrl("http://localhost"), resource_server_url=None),
     )
+
+    async def health(request: Request) -> Response:
+        # The SDK's auth middleware only wraps /mcp, so the same check is repeated here.
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or await tokens.verify_token(token) is None:
+            return Response(status_code=401)
+        return JSONResponse({name: _health(connection) for name, connection in live.items()})
+
+    app.router.routes.append(Route("/health", health))
+    return app
 
 
 class _AgentTokens:
@@ -112,6 +127,7 @@ def _build_server(
     cooldown: float,
     faults: Sequence[Fault],
     error_style: str,
+    live: Upstreams,
 ) -> Server[Upstreams]:
     watch = RetryWatch()
     record = audit
@@ -134,6 +150,8 @@ def _build_server(
             )
             for name, target in targets.items()
         }
+        # Shared with the health route, which reads state and never touches the connections.
+        live.update(connections)
         async with anyio.create_task_group() as owners:
             # Connected concurrently, so one slow upstream does not hold up the others.
             async with anyio.create_task_group() as starting:
@@ -141,6 +159,7 @@ def _build_server(
                     starting.start_soon(owners.start, connection.run)
             yield connections
             owners.cancel_scope.cancel()
+            live.clear()
 
     def upstream_changed(upstream: str, state: str, reason: str | None) -> None:
         if state == "down":
@@ -256,6 +275,18 @@ def _build_server(
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
+
+
+def _health(connection: Connection) -> dict[str, str | None]:
+    def stamp(moment: datetime | None) -> str | None:
+        return moment.isoformat(timespec="milliseconds") if moment else None
+
+    return {
+        "status": connection.state,
+        "last_error": connection.last_error,
+        "last_success": stamp(connection.last_success),
+        "last_change": stamp(connection.last_change),
+    }
 
 
 def _now() -> str:
