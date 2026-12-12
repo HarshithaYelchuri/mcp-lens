@@ -171,6 +171,33 @@ async def test_upstream_returning_jsonrpc_error_is_audited_as_error_and_stays_up
     assert not state_events(audit_events, "failing")
 
 
+def malformed_server() -> Server:
+    async def list_tools(ctx, params) -> types.ListToolsResult:
+        schema = {"type": "object", "properties": {"count": {"type": "integer"}}}
+        tool = types.Tool(name="count", input_schema={"type": "object"}, output_schema=schema)
+        return types.ListToolsResult(tools=[tool])
+
+    async def call_tool(ctx, params) -> types.CallToolResult:
+        return types.CallToolResult(content=[], structured_content={"count": "many"})
+
+    return Server("malformed", on_list_tools=list_tools, on_call_tool=call_tool)
+
+
+@pytest.mark.parametrize("extra", [{"malformed": malformed_server()}])
+async def test_upstream_answering_with_malformed_content_is_an_error_not_an_outage(
+    connect, audit_events
+):
+    async with connect("admin-secret") as admin:
+        first = await admin.call_tool("malformed__count", {})
+        second = await admin.call_tool("malformed__count", {})
+
+    for result in (first, second):
+        assert result.is_error
+        assert "Invalid structured content" in result.content[0].text
+    assert [event["outcome"] for event in audit_events if "agent" in event] == ["error", "error"]
+    assert not state_events(audit_events, "malformed")
+
+
 async def test_open_breaker_fails_fast_without_contacting_the_upstream():
     connection = Connection("x", CRASHING, on_change=lambda *_: None)
     async with anyio.create_task_group() as tasks:

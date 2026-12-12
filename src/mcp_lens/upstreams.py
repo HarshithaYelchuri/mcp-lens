@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import anyio
+import httpx2
 from anyio.abc import TaskStatus
 from mcp import Client, MCPError, StdioServerParameters, types
 from mcp.server import Server
@@ -25,6 +26,15 @@ Target = StdioServerParameters | str | Server[Any] | MCPServer
 
 DEFAULT_TIMEOUT = 30.0
 COOLDOWN = 5.0
+
+# What a lost connection raises, as opposed to an upstream that answered badly.
+_TRANSPORT_ERRORS = (
+    OSError,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
+    httpx2.TransportError,
+)
 
 
 class Unavailable(Exception):
@@ -124,10 +134,10 @@ class Connection:
         except Exception as error:
             if _is_transport_failure(error):
                 raise self._break(client, error) from error
-            # A JSON-RPC error: the upstream is alive and refused the call. An MCPError's
-            # str() is its message, which the agent sees as the tool's error.
+            # The upstream answered, with an error or a malformed result: it is alive, so the
+            # agent sees a tool error rather than an outage.
             result = types.CallToolResult(
-                is_error=True, content=[types.TextContent(type="text", text=str(error))]
+                is_error=True, content=[types.TextContent(type="text", text=_describe(error))]
             )
         self.last_success = datetime.now(UTC)
         return result
@@ -196,9 +206,13 @@ class Connection:
                 return tools
 
 
-def _is_transport_failure(error: Exception) -> bool:
-    # Any other MCPError is the upstream answering; anything else means it could not answer.
-    return not isinstance(error, MCPError) or error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT)
+def _is_transport_failure(error: BaseException) -> bool:
+    if isinstance(error, BaseExceptionGroup):
+        return all(_is_transport_failure(inner) for inner in error.exceptions)
+    if isinstance(error, MCPError):
+        # Any other code is the upstream answering, so it is alive.
+        return error.code in (CONNECTION_CLOSED, REQUEST_TIMEOUT)
+    return isinstance(error, _TRANSPORT_ERRORS)
 
 
 def _describe(error: BaseException) -> str:
