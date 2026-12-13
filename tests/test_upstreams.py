@@ -47,6 +47,19 @@ async def until(condition: Callable[[], bool]) -> None:
             await anyio.sleep(0.01)
 
 
+@asynccontextmanager
+async def running(connection: Connection, seconds: float = 10) -> AsyncIterator[None]:
+    """Run the connection's owner for the block, then stop it.
+
+    Bounded, owner shutdown included, so a hang fails the test instead of stalling the suite.
+    """
+    with anyio.fail_after(seconds, reason=f"the test hung for {seconds:g} s"):
+        async with anyio.create_task_group() as tasks:
+            await tasks.start(connection.run)
+            yield
+            tasks.cancel_scope.cancel()
+
+
 def math_server() -> MCPServer:
     math = MCPServer("math")
 
@@ -201,8 +214,8 @@ async def test_upstream_answering_with_malformed_content_is_an_error_not_an_outa
 
 async def test_open_breaker_fails_fast_without_contacting_the_upstream():
     connection = Connection("x", CRASHING, on_change=lambda *_: None)
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)
+    # A real process, which can be slow to start on a loaded machine.
+    async with running(connection, seconds=60):
         with pytest.raises(Unavailable):
             await connection.call_tool("crash", {})
         await until(lambda: connection.state == "down")
@@ -211,7 +224,6 @@ async def test_open_breaker_fails_fast_without_contacting_the_upstream():
         with pytest.raises(Unavailable):
             await connection.call_tool("crash", {})
         assert time.perf_counter() - started < 0.1
-        tasks.cancel_scope.cancel()
 
 
 async def test_half_open_lets_exactly_one_probe_through(flaky):
@@ -227,15 +239,13 @@ async def test_half_open_lets_exactly_one_probe_through(flaky):
             outcome = "unavailable"
         outcomes.append((outcome, time.perf_counter() - started))
 
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)
+    async with running(connection):
         assert connection.state == "down"
         flaky.reachable, flaky.delay = True, 0.5
         await anyio.sleep(0.06)
         async with anyio.create_task_group() as calls:
             for _ in range(5):
                 calls.start_soon(call)
-        tasks.cancel_scope.cancel()
 
     refused = [elapsed for outcome, elapsed in outcomes if outcome == "unavailable"]
     assert len(refused) == 4
@@ -249,13 +259,11 @@ async def test_listing_after_cooldown_reconnects_a_recovered_upstream(flaky):
     connection = Connection(
         "math", math_server(), cooldown=0.05, on_change=lambda *change: changes.append(change)
     )
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)
+    async with running(connection):
         assert await connection.list_tools() == []
         flaky.reachable = True
         await anyio.sleep(0.06)
         tools = await connection.list_tools()
-        tasks.cancel_scope.cancel()
 
     assert [tool.name for tool in tools] == ["add"]
     assert connection.state == "up"
@@ -271,8 +279,7 @@ async def test_failed_half_open_probe_restarts_the_cooldown(flaky, delay, reason
     connection = Connection(
         "math", math_server(), timeout=0.1, cooldown=0.3, on_change=lambda *_: None
     )
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)
+    async with running(connection):
         flaky.delay = delay
         await anyio.sleep(0.35)
         with pytest.raises(Unavailable) as probe:
@@ -282,7 +289,6 @@ async def test_failed_half_open_probe_restarts_the_cooldown(flaky, delay, reason
         with pytest.raises(Unavailable) as refused:
             await connection.call_tool("add", {"a": 1, "b": 2})
         elapsed = time.perf_counter() - started
-        tasks.cancel_scope.cancel()
 
     assert elapsed < 0.05
     assert flaky.attempts == 2  # the failed first connect, then the probe; no third
@@ -293,8 +299,7 @@ async def test_a_reconnect_that_never_finishes_is_abandoned_at_the_deadline(flak
     connection = Connection(
         "math", math_server(), timeout=0.1, cooldown=0.3, on_change=lambda *_: None
     )
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)
+    async with running(connection):
         flaky.reachable, flaky.delay = True, math.inf
         await anyio.sleep(0.35)
         with pytest.raises(Unavailable):
@@ -303,7 +308,6 @@ async def test_a_reconnect_that_never_finishes_is_abandoned_at_the_deadline(flak
         flaky.delay = 0.0
         await anyio.sleep(0.35)
         result = await connection.call_tool("add", {"a": 1, "b": 2})
-        tasks.cancel_scope.cancel()
 
     assert result.content[0].text == "3"
 
@@ -313,12 +317,10 @@ async def test_a_failing_on_change_callback_does_not_stop_the_connection(flaky, 
         raise RuntimeError("audit sink is full")
 
     connection = Connection("math", math_server(), cooldown=0.05, on_change=broken_sink)
-    async with anyio.create_task_group() as tasks:
-        await tasks.start(connection.run)  # down at startup: the callback raises
+    async with running(connection):  # down at startup: the callback raises
         flaky.reachable = True
         await anyio.sleep(0.06)
         result = await connection.call_tool("add", {"a": 1, "b": 2})  # up: it raises again
-        tasks.cancel_scope.cancel()
 
     assert result.content[0].text == "3"
     assert connection.state == "up"

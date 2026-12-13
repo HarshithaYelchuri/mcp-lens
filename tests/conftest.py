@@ -85,13 +85,28 @@ async def gateway_url(upstreams, agents, audit_events, gateway_options) -> Async
     """The gateway on a real socket, so requests go through the same auth stack as production."""
     app = build_app(upstreams, agents, audit=audit_events.append, **gateway_options)
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
+    stopped = anyio.Event()
+
+    async def serve() -> None:
+        try:
+            await server.serve()
+        finally:
+            stopped.set()
+
     async with anyio.create_task_group() as tasks:
-        tasks.start_soon(server.serve)
-        while not server.started:
-            await anyio.sleep(0.01)
+        tasks.start_soon(serve)
+        # Bounded both ways, so a gateway that cannot start or stop fails the test instead of
+        # stalling the suite. Starting waits out each upstream's first connect, at most 30 s.
+        with anyio.fail_after(60, reason="the gateway did not start within 60 s"):
+            while not server.started:
+                if stopped.is_set():
+                    raise RuntimeError("the gateway stopped before it started")
+                await anyio.sleep(0.01)
         port = server.servers[0].sockets[0].getsockname()[1]
         yield f"http://127.0.0.1:{port}/mcp"
         server.should_exit = True
+        with anyio.fail_after(10, reason="the gateway did not stop within 10 s"):
+            await stopped.wait()
 
 
 @pytest.fixture

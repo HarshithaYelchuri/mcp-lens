@@ -29,6 +29,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test still running after this long gets every thread's stack dumped, even one stuck where no
+# cancellation reaches, so a hang shows where it is instead of stalling the suite silently.
+faulthandler_timeout = 120
 
 [tool.ruff]
 line-length = 100

@@ -80,6 +80,11 @@ def gateway_options():
     return {"timeout": TIMEOUT, "cooldown": COOLDOWN}
 
 
+def bounded() -> anyio.CancelScope:
+    """Each test is bounded, so a hang fails it fast instead of stalling the suite."""
+    return anyio.fail_after(10, reason="the test hung for 10 s")
+
+
 async def until(condition: Callable[[], object]) -> None:
     with anyio.fail_after(10):
         while not condition():
@@ -107,11 +112,12 @@ async def time_out_mail(admin: Client, times: int) -> None:
 
 
 async def test_hung_mail_call_returns_unavailable_within_the_deadline(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        hang.on = True
-        started = time.perf_counter()
-        result = await admin.call_tool("mail__search", {})
-        elapsed = time.perf_counter() - started
+    with bounded():
+        async with connect("admin-secret") as admin:
+            hang.on = True
+            started = time.perf_counter()
+            result = await admin.call_tool("mail__search", {})
+            elapsed = time.perf_counter() - started
 
     assert elapsed < 0.5
     assert result.is_error
@@ -122,13 +128,14 @@ async def test_hung_mail_call_returns_unavailable_within_the_deadline(connect, h
 
 
 async def test_breaker_opens_after_three_consecutive_timeouts(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        hang.on = True
-        await time_out_mail(admin, 3)
-        started = time.perf_counter()
-        fourth = await admin.call_tool("mail__search", {})
-        elapsed = time.perf_counter() - started
-        await until(lambda: "down" in mail_trail(audit_events))
+    with bounded():
+        async with connect("admin-secret") as admin:
+            hang.on = True
+            await time_out_mail(admin, 3)
+            started = time.perf_counter()
+            fourth = await admin.call_tool("mail__search", {})
+            elapsed = time.perf_counter() - started
+            await until(lambda: "down" in mail_trail(audit_events))
 
     assert elapsed < 0.05
     assert fourth.is_error
@@ -140,17 +147,19 @@ async def test_breaker_opens_after_three_consecutive_timeouts(connect, hang, aud
 
 
 async def test_calendar_and_crm_succeed_while_mail_hangs(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        await admin.list_tools()  # the client lists once to validate results; not under test here
-        hang.on = True
-        async with anyio.create_task_group() as calls:
-            calls.start_soon(admin.call_tool, "mail__search", {})
-            await until(lambda: hang.waiting)
-            # Mail's call is still in flight, so these only pass if calls run side by side.
-            started = time.perf_counter()
-            calendar = await admin.call_tool("calendar__search", {})
-            crm = await admin.call_tool("crm__search", {})
-            elapsed = time.perf_counter() - started
+    with bounded():
+        async with connect("admin-secret") as admin:
+            # The client lists once to validate results; not under test here.
+            await admin.list_tools()
+            hang.on = True
+            async with anyio.create_task_group() as calls:
+                calls.start_soon(admin.call_tool, "mail__search", {})
+                await until(lambda: hang.waiting)
+                # Mail's call is still in flight, so these only pass if calls run side by side.
+                started = time.perf_counter()
+                calendar = await admin.call_tool("calendar__search", {})
+                crm = await admin.call_tool("crm__search", {})
+                elapsed = time.perf_counter() - started
 
     assert elapsed < TIMEOUT
     assert calendar.content[0].text == "calendar found"
@@ -163,12 +172,13 @@ async def test_calendar_and_crm_succeed_while_mail_hangs(connect, hang, audit_ev
 
 
 async def test_listing_returns_within_the_deadline_with_last_known_mail_tools(connect, hang):
-    async with connect("admin-secret") as admin:
-        before = [tool.name for tool in (await admin.list_tools()).tools]
-        hang.on = True
-        started = time.perf_counter()
-        after = [tool.name for tool in (await admin.list_tools(cache_mode="bypass")).tools]
-        elapsed = time.perf_counter() - started
+    with bounded():
+        async with connect("admin-secret") as admin:
+            before = [tool.name for tool in (await admin.list_tools()).tools]
+            hang.on = True
+            started = time.perf_counter()
+            after = [tool.name for tool in (await admin.list_tools(cache_mode="bypass")).tools]
+            elapsed = time.perf_counter() - started
 
     assert elapsed < 0.5
     assert hang.waiting == 1  # mail was really asked, and did not answer
@@ -178,15 +188,16 @@ async def test_listing_returns_within_the_deadline_with_last_known_mail_tools(co
 async def test_concurrent_calls_during_half_open_do_not_wait_for_the_probe(
     connect, hang, audit_events
 ):
-    async with connect("admin-secret") as admin:
-        hang.on = True
-        await time_out_mail(admin, 3)
-        await until(lambda: "down" in mail_trail(audit_events))
-        await anyio.sleep(COOLDOWN)
-        # Mail is still hung, so the one probe waits out the full deadline on the handshake.
-        async with anyio.create_task_group() as calls:
-            for _ in range(5):
-                calls.start_soon(admin.call_tool, "mail__search", {})
+    with bounded():
+        async with connect("admin-secret") as admin:
+            hang.on = True
+            await time_out_mail(admin, 3)
+            await until(lambda: "down" in mail_trail(audit_events))
+            await anyio.sleep(COOLDOWN)
+            # Mail is still hung, so the one probe waits out the full deadline on the handshake.
+            async with anyio.create_task_group() as calls:
+                for _ in range(5):
+                    calls.start_soon(admin.call_tool, "mail__search", {})
 
     half_open = call_events(audit_events, "mail__search")[3:]
     probes = [event for event in half_open if event["outcome"] == "timeout"]
@@ -203,13 +214,14 @@ async def test_concurrent_calls_during_half_open_do_not_wait_for_the_probe(
 
 
 async def test_mail_recovers_after_cooldown_and_breaker_closes(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        hang.on = True
-        await time_out_mail(admin, 3)
-        await until(lambda: "down" in mail_trail(audit_events))
-        hang.on = False
-        await anyio.sleep(COOLDOWN)
-        result = await admin.call_tool("mail__search", {})
+    with bounded():
+        async with connect("admin-secret") as admin:
+            hang.on = True
+            await time_out_mail(admin, 3)
+            await until(lambda: "down" in mail_trail(audit_events))
+            hang.on = False
+            await anyio.sleep(COOLDOWN)
+            result = await admin.call_tool("mail__search", {})
 
     assert result.content[0].text == "mail found"
     assert call_events(audit_events, "mail__search")[-1]["outcome"] == "ok"
@@ -217,28 +229,30 @@ async def test_mail_recovers_after_cooldown_and_breaker_closes(connect, hang, au
 
 
 async def test_audit_records_failure_and_recovery(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        hang.on = True
-        await time_out_mail(admin, 3)
-        await until(lambda: "down" in mail_trail(audit_events))
-        hang.on = False
-        await anyio.sleep(COOLDOWN)
-        await admin.call_tool("mail__search", {})
+    with bounded():
+        async with connect("admin-secret") as admin:
+            hang.on = True
+            await time_out_mail(admin, 3)
+            await until(lambda: "down" in mail_trail(audit_events))
+            hang.on = False
+            await anyio.sleep(COOLDOWN)
+            await admin.call_tool("mail__search", {})
 
     assert mail_trail(audit_events) == ["timeout", "timeout", "timeout", "down", "up", "ok"]
 
 
 async def test_timeout_counter_resets_after_an_answer(connect, hang, audit_events):
-    async with connect("admin-secret") as admin:
-        for _ in range(2):
+    with bounded():
+        async with connect("admin-secret") as admin:
+            for _ in range(2):
+                hang.on = True
+                await time_out_mail(admin, 1)
+                hang.on = False
+                await admin.call_tool("mail__search", {})
             hang.on = True
             await time_out_mail(admin, 1)
             hang.on = False
-            await admin.call_tool("mail__search", {})
-        hang.on = True
-        await time_out_mail(admin, 1)
-        hang.on = False
-        last = await admin.call_tool("mail__search", {})
+            last = await admin.call_tool("mail__search", {})
 
     assert last.content[0].text == "mail found"  # still closed: the call reached mail
     assert mail_trail(audit_events) == ["timeout", "ok", "timeout", "ok", "timeout", "ok"]
@@ -258,17 +272,18 @@ async def test_gateway_shuts_down_promptly_while_an_upstream_hangs(upstreams, ag
             hang.on = True
             await admin.call_tool("mail__search", {})
 
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(server.serve)
-        await until(lambda: server.started)
-        port = server.servers[0].sockets[0].getsockname()[1]
-        async with anyio.create_task_group() as agent:
-            agent.start_soon(call_mail, f"http://127.0.0.1:{port}/mcp")
-            await until(lambda: hang.waiting)
-            # The agent gives up; the gateway's call to mail is still in flight.
-            agent.cancel_scope.cancel()
-        started = time.perf_counter()
-        server.should_exit = True
+    with bounded():
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(server.serve)
+            await until(lambda: server.started)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            async with anyio.create_task_group() as agent:
+                agent.start_soon(call_mail, f"http://127.0.0.1:{port}/mcp")
+                await until(lambda: hang.waiting)
+                # The agent gives up; the gateway's call to mail is still in flight.
+                agent.cancel_scope.cancel()
+            started = time.perf_counter()
+            server.should_exit = True
     elapsed = time.perf_counter() - started
 
     assert elapsed < 3
