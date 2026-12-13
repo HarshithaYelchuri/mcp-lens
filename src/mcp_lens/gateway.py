@@ -251,12 +251,18 @@ def _build_server(
                 return types.CallToolResult(content=[])
             if fault and fault.kind == "down":
                 raise Unavailable("connection refused")
+            deadline = deadlines[upstream]
             if fault and fault.kind == "delay":
-                deadline = deadlines[upstream]
                 await anyio.sleep(min(fault.seconds or 0, deadline))
                 if (fault.seconds or 0) >= deadline:
                     raise Unavailable(f"timed out after {deadline:g} s", timed_out=True)
             result = await connection.call_tool(tool, params.arguments)
+            if fault and fault.kind == "lost_response":
+                # The upstream did run the tool; only its answer is lost. The agent sees the
+                # same timeout as a real one, and the audit keeps what actually happened.
+                event["upstream_outcome"] = "error" if result.is_error else "ok"
+                await anyio.sleep(max(0.0, deadline - (time.perf_counter() - started)))
+                raise Unavailable(f"timed out after {deadline:g} s", timed_out=True)
             if findings := scan_result(result):
                 outcome = "blocked"
                 event["findings"] = findings

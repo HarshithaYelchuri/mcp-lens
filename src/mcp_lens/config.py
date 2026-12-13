@@ -93,7 +93,7 @@ class Fault(_Strict):
     """A failure to inject into calls to matching tools, to rehearse an outage."""
 
     match: str  # a glob over "<upstream>/<tool>", as in an agent's rules
-    kind: Literal["down", "delay", "error", "empty"]
+    kind: Literal["down", "delay", "error", "empty", "lost_response"]
     seconds: PositiveFloat | None = None
     message: str | None = None
 

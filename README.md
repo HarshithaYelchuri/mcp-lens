@@ -35,7 +35,7 @@ Early. What works today:
 - Tools re-exposed as `<upstream>__<tool>`, so names never clash
 - A failed or hung upstream is cut off after a deadline and fails fast afterwards, without
   affecting other upstreams
-- Fault injection (`down`, `delay`, `error`, `empty`) from the YAML config
+- Fault injection (`down`, `delay`, `error`, `empty`, `lost_response`) from the YAML config
 - Retry-storm detection and an authenticated `GET /health`
 - Every agent authenticates with its own bearer token, with per-agent allow/deny rules
 - An audit trail of every tool call, allowed or not
@@ -87,12 +87,19 @@ faults:
     message: "503 Service Unavailable"
   - match: "files/search"
     kind: empty           # success with no content: the silent failure
+  - match: "mail/send_email"
+    kind: lost_response   # the tool runs, then its answer is lost: the agent sees a timeout
 ```
 
 - Faults act on calls only. The upstream stays connected and its tools stay listed, like an
   outage that starts mid-session.
 - A `down` fault returns the same message and audit outcome as a real lost connection.
 - `empty` is not flagged by the gateway: it simulates a server that fails silently.
+- `lost_response` forwards the call, so the upstream really carries it out, then waits out
+  the deadline and returns the same timeout as a real one. A timeout does not mean nothing
+  happened, and this fault tests whether an agent assumes it does: an agent that retries a
+  write performs it twice, because the gateway does not deduplicate. The audit event
+  records `"upstream_outcome"` (`ok` or `error`), what the upstream actually answered.
 - Every audit event for a faulted call carries `"fault": "<kind>"`, so an injected failure is
   never mistaken for a real one.
 - Faults are read at startup; restart the gateway to change them. A fault whose glob can
@@ -365,7 +372,7 @@ uv run mcp-lens --config examples/lens.yaml > audit.jsonl
 | `failed`  | the call ended without an answer, for example because the agent cancelled it |
 
 Other fields: `reason` on `unavailable` and `timeout`; `fault` (the injected kind) on any
-faulted call. Two more kinds of line appear in the trail:
+faulted call; `upstream_outcome` on a `lost_response` call. Two more kinds of line appear in the trail:
 
 - State events, when an upstream goes down or recovers:
   `{"time": "...", "upstream": "mail", "state": "down", "reason": "timed out after 5 s"}`

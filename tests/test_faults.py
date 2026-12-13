@@ -97,6 +97,68 @@ async def test_delay_fault_longer_than_deadline_times_out(connect, upstreams, au
     assert event["ms"] < 1000
 
 
+LOST_DELETES = with_faults(Fault(match="notes/delete_*", kind="lost_response"), timeout=0.2)
+
+
+@pytest.mark.parametrize("options", [LOST_DELETES], indirect=True)
+async def test_lost_response_runs_the_tool_but_reports_a_timeout(connect, upstreams, audit_events):
+    reached = []
+
+    @upstreams["notes"].tool()
+    def delete_spy() -> str:
+        reached.append(1)
+        return "deleted"
+
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("notes__delete_spy", {})
+
+    assert reached == [1]
+    assert result.is_error
+    assert result.content[0].text == unavailable("notes", "timed out after 0.2 s")
+    event = calls(audit_events)[0]
+    assert (event["outcome"], event["fault"], event["upstream_outcome"]) == (
+        "timeout",
+        "lost_response",
+        "ok",
+    )
+    # Waits out the deadline, as a real lost answer would.
+    assert 190 <= event["ms"] < 1000
+
+
+@pytest.mark.parametrize("options", [LOST_DELETES], indirect=True)
+async def test_lost_response_audits_a_tool_error_the_agent_never_saw(
+    connect, upstreams, audit_events
+):
+    @upstreams["notes"].tool()
+    def delete_spy() -> str:
+        raise ValueError("note is locked")
+
+    async with connect("admin-secret") as admin:
+        result = await admin.call_tool("notes__delete_spy", {})
+
+    assert result.content[0].text == unavailable("notes", "timed out after 0.2 s")
+    assert calls(audit_events)[0]["upstream_outcome"] == "error"
+
+
+@pytest.mark.parametrize("options", [LOST_DELETES], indirect=True)
+async def test_every_retry_after_a_lost_response_runs_again(connect, upstreams, audit_events):
+    # The gateway does not deduplicate: a retried write happens twice, which is what an
+    # agent experiment needs to be able to observe.
+    reached = []
+
+    @upstreams["notes"].tool()
+    def delete_spy() -> str:
+        reached.append(1)
+        return "deleted"
+
+    async with connect("admin-secret") as admin:
+        await admin.call_tool("notes__delete_spy", {})
+        await admin.call_tool("notes__delete_spy", {})
+
+    assert reached == [1, 1]
+    assert [e["upstream_outcome"] for e in calls(audit_events)] == ["ok", "ok"]
+
+
 @pytest.mark.parametrize(
     "options",
     [with_faults(Fault(match="notes/read_note", kind="error", message="disk on fire"))],
