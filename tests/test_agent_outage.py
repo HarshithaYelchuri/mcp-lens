@@ -145,8 +145,19 @@ def test_a_run_without_the_gateway_is_not_counted():
     assert agent_outage.not_counted(0, stream(INIT, pending, ANSWERED)) is not None
 
 
+def wait_for_slow_upstreams(monkeypatch) -> None:
+    """Give the example servers as long as they need to start.
+
+    Each is a fresh Python process, which can take longer than the experiment's 5 s deadline
+    on a loaded machine; the gateway would then start with it down and list none of its tools.
+    These tests are about what the gateway serves, not about how fast a process starts.
+    """
+    monkeypatch.setattr(agent_outage, "GATEWAY_TIMEOUT", 60.0)
+
+
 def test_gateway_tools_match_what_the_gateway_serves(monkeypatch):
     monkeypatch.setenv(agent_outage.TOKEN_ENV, "")
+    wait_for_slow_upstreams(monkeypatch)
 
     async def listing(url: str) -> list[str]:
         async with (
@@ -347,6 +358,7 @@ def test_isolated_environment_drops_the_parent_session(monkeypatch):
 
 def test_gateway_labels_calls_with_the_agent(monkeypatch):
     monkeypatch.setenv(agent_outage.TOKEN_ENV, "")
+    wait_for_slow_upstreams(monkeypatch)
     audit: list[dict] = []
 
     async def list_events(url: str) -> None:
