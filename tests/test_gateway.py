@@ -213,15 +213,20 @@ def health_url(gateway_url: str) -> str:
     return gateway_url.removesuffix("/mcp") + "/health"
 
 
-async def test_health_requires_a_token(gateway_url):
-    async with httpx2.AsyncClient() as http:
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic admin-secret"}],
+    ids=["no token", "wrong token", "wrong scheme"],
+)
+async def test_health_requires_a_valid_token(gateway_url, headers):
+    async with httpx2.AsyncClient(headers=headers) as http:
         response = await http.get(health_url(gateway_url))
 
     assert response.status_code == 401
 
 
 async def test_health_reports_every_upstream_as_up(gateway_url):
-    headers = {"Authorization": "Bearer reader-secret"}
+    headers = {"Authorization": "Bearer admin-secret"}
     async with httpx2.AsyncClient(headers=headers) as http:
         response = await http.get(health_url(gateway_url))
 
@@ -248,3 +253,12 @@ async def test_health_reports_a_dead_upstream_with_its_error(gateway_url):
     assert report["dead"]["last_error"]
     assert report["dead"]["last_success"] is None
     datetime.fromisoformat(report["dead"]["last_change"])
+
+
+async def test_health_shows_an_agent_only_the_upstreams_it_may_use(gateway_url):
+    headers = {"Authorization": "Bearer reader-secret"}
+    async with httpx2.AsyncClient(headers=headers) as http:
+        response = await http.get(health_url(gateway_url))
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"notes"}

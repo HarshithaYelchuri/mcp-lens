@@ -93,9 +93,14 @@ def build_app(
     async def health(request: Request) -> Response:
         # The SDK's auth middleware only wraps /mcp, so the same check is repeated here.
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or await tokens.verify_token(token) is None:
+        access = await tokens.verify_token(token) if scheme.lower() == "bearer" else None
+        if access is None:
             return Response(status_code=401)
-        return JSONResponse({name: _health(connection) for name, connection in live.items()})
+        # Only upstreams the agent may use, so health cannot reveal what its policy hides.
+        agent = agents[access.client_id]
+        return JSONResponse(
+            {name: _health(connection) for name, connection in live.items() if agent.may_use(name)}
+        )
 
     app.router.routes.append(Route("/health", health))
     return app

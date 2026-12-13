@@ -146,7 +146,9 @@ failures.
 ## Health
 
 `GET /health` reports each upstream's state. It needs the same bearer token as `/mcp`,
-because upstream names and errors are internal.
+because upstream names and errors are internal, and it lists only the upstreams that agent's
+policy lets it use: an upstream is shown if an allow rule names it and no deny rule covers
+all of its tools.
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/health

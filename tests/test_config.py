@@ -136,3 +136,25 @@ def test_first_matching_fault_wins():
     assert find_fault([first, second], "notes", "delete_note") is first
     assert find_fault([first, second], "notes", "read_note") is second
     assert find_fault([first, second], "math", "add") is None
+
+
+@pytest.mark.parametrize(
+    ("allow", "deny", "upstream", "may_use"),
+    [
+        (["notes/*"], [], "notes", True),
+        (["notes/read_note"], [], "notes", True),
+        (["*"], [], "notes", True),
+        (["*/read_*"], [], "notes", True),
+        (["notes/*"], [], "math", False),
+        ([], [], "notes", False),
+        (["notes/*"], ["notes/delete_*"], "notes", True),
+        (["notes/*"], ["notes/*"], "notes", False),
+        (["*"], ["*"], "notes", False),
+    ],
+)
+def test_agent_may_use_an_upstream_only_if_some_tool_could_be_permitted(
+    allow, deny, upstream, may_use
+):
+    agent = Agent(token_env="TOKEN", allow=allow, deny=deny)
+
+    assert agent.may_use(upstream) is may_use

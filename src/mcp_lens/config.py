@@ -61,12 +61,32 @@ class Agent(_Strict):
             return False
         return any(fnmatchcase(subject, pattern) for pattern in self.allow)
 
+    def may_use(self, upstream: str) -> bool:
+        """Whether some tool of the upstream could be permitted, without knowing its tools.
+
+        Decides which upstreams /health reveals, so an upstream is shown only if an allow rule
+        names it and no deny rule covers every tool on it ("<upstream>/*" or wider).
+        """
+        every_tool = f"{upstream}/*"
+        if any(fnmatchcase(every_tool, pattern) for pattern in self.deny):
+            return False
+        return any(_could_match(upstream, pattern) for pattern in self.allow)
+
     def token(self) -> str:
         """The bearer token this agent authenticates with, read from the environment."""
         token = os.environ.get(self.token_env)
         if not token:
             raise ValueError(f"environment variable {self.token_env} is not set")
         return token
+
+
+def _could_match(upstream: str, pattern: str) -> bool:
+    """Whether a glob over "<upstream>/<tool>" could match some tool of the upstream."""
+    upstream_part, slash, _ = pattern.partition("/")
+    if slash:
+        return fnmatchcase(upstream, upstream_part)
+    # A pattern with no "/" (such as "*") can still match whole subjects.
+    return fnmatchcase(f"{upstream}/*", pattern)
 
 
 class Fault(_Strict):
