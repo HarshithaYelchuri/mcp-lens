@@ -94,7 +94,9 @@ faults:
 - `empty` is not flagged by the gateway: it simulates a server that fails silently.
 - Every audit event for a faulted call carries `"fault": "<kind>"`, so an injected failure is
   never mistaken for a real one.
-- Faults are read at startup; restart the gateway to change them.
+- Faults are read at startup; restart the gateway to change them. A fault whose glob can
+  match no configured upstream is rejected then, so a typo cannot leave a rehearsal running
+  with no outage.
 
 ## Circuit breaker and timeouts
 

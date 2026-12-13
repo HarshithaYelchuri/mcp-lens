@@ -127,6 +127,16 @@ class Config(_Strict):
                 )
         return upstreams
 
+    @model_validator(mode="after")
+    def _faults_match_an_upstream(self) -> Self:
+        # A misspelled upstream would otherwise leave the rehearsal running with no outage.
+        for fault in self.faults:
+            if not any(_could_match(upstream, fault.match) for upstream in self.upstreams):
+                raise ValueError(
+                    f"fault {fault.match!r} ({fault.kind}) matches no configured upstream"
+                )
+        return self
+
 
 def load(path: Path) -> Config:
     return Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from mcp import StdioServerParameters
 from pydantic import ValidationError
@@ -158,3 +160,39 @@ def test_agent_may_use_an_upstream_only_if_some_tool_could_be_permitted(
     agent = Agent(token_env="TOKEN", allow=allow, deny=deny)
 
     assert agent.may_use(upstream) is may_use
+
+
+def test_loads_faults(tmp_path):
+    path = tmp_path / "lens.yaml"
+    path.write_text(
+        """
+upstreams:
+  mail:
+    url: http://localhost:9000/mcp
+agents: {}
+faults:
+  - match: "mail/*"
+    kind: delay
+    seconds: 45
+  - match: "mail/send"
+    kind: error
+    message: "503 Service Unavailable"
+"""
+    )
+
+    assert load(path).faults == [
+        Fault(match="mail/*", kind="delay", seconds=45),
+        Fault(match="mail/send", kind="error", message="503 Service Unavailable"),
+    ]
+
+
+@pytest.mark.parametrize("match", ["mial/*", "calendar/list_events"])
+def test_rejects_fault_that_matches_no_upstream(match):
+    with pytest.raises(ValidationError, match=re.escape(f"fault '{match}' (down) matches no")):
+        Config.model_validate(
+            {
+                "upstreams": {"mail": {"url": "http://localhost:9000/mcp"}},
+                "agents": {},
+                "faults": [{"match": match, "kind": "down"}],
+            }
+        )
