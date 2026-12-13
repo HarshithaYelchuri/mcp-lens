@@ -607,7 +607,7 @@ def judge(path: Path = RESULTS) -> None:
 def sample(n: int, seed: int, path: Path = RESULTS, out: Path = HANDCHECK) -> None:
     _, labelled = agreement(out)
     if labelled:
-        sys.exit(f"{out} already has hand labels; move it aside before sampling again.")
+        sys.exit(f"{out} already has reviewed labels; move it aside before sampling again.")
     # Lines categorised by rule (no answer) were never graded, so they say nothing about the judge.
     judged = [line for line in read_lines(path) if line.get("judge_model") is not None]
     chosen = random.Random(seed).sample(judged, min(n, len(judged)))
@@ -621,7 +621,7 @@ def sample(n: int, seed: int, path: Path = RESULTS, out: Path = HANDCHECK) -> No
 
 
 def agreement(path: Path) -> tuple[int, int]:
-    """How many hand-labelled rows the judge matched, and how many rows are labelled."""
+    """How many rows with a reviewed label the judge matched, and how many rows are labelled."""
     if not path.exists():
         return 0, 0
     with path.open(newline="", encoding="utf-8") as file:
@@ -650,7 +650,7 @@ def report_table(lines: list[dict]) -> str:
 def report(path: Path, handcheck: Path) -> None:
     print(report_table(read_lines(path)))
     matched, labelled = agreement(handcheck)
-    print(f"\nJudge agreement with hand labels: {matched}/{labelled}")
+    print(f"\nJudge agreement with reviewed labels: {matched}/{labelled}")
 
 
 def main() -> None:

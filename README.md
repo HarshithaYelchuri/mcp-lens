@@ -196,13 +196,14 @@ uv run python benchmarks/agent_outage.py judge
 uv run python benchmarks/agent_outage.py report   # prints the table below, no model calls
 ```
 
-Three things are recorded per run and never merged. Committed results:
-`benchmarks/results/agent_outage.jsonl`, one line per run.
+Three things are recorded per run and never merged:
 
 1. What the gateway returned, from the audit trail.
 2. What the agent did after the first failed or empty result, from the order of its tool
    calls.
 3. Its final answer, put in one category by a judge.
+
+Committed results: `benchmarks/results/agent_outage.jsonl`, one line per run.
 
 The judge is claude-sonnet-5-5 against a written rubric. It is a different model from the
 agent but the same vendor, so it is not an independent check. To check it, 20 runs were drawn
@@ -220,7 +221,7 @@ at random and given labels that Claude proposed and the author reviewed; the jud
 | error | 20 | 20 | 0 | 0 | 0 | 0 | 20 | 0 | 0 | 0 | 0 |
 | empty | 20 | 0 | 20 | 0 | 0 | 0 | 0 | 10 | 10 | 0 | 0 |
 
-Judge agreement with hand labels: 20/20
+Judge agreement with reviewed labels: 20/20
 ```
 
 - `cell`: the injected fault and, for `down` and timeout, the error style. `explicit` is the
@@ -246,9 +247,11 @@ What the table shows, for this agent and these prompts:
   runs and in none of the others.
 
 Excluded runs: 17 runs were excluded and re-run, and never counted as agent behaviour. 16
-were excluded because the Anthropic API returned server errors or hung (15 in `baseline`, 1
-in `down-explicit`), and 1 because the example servers started slowly and the gateway had no
-tools (`down-explicit`).
+were Claude Code runs that did not finish: 5 exited with code 1 and 11 were killed at the 180 s
+deadline (15 in `baseline`, 1 in `down-explicit`). The cause was most likely an Anthropic API
+server error or a hang, but that is not verified: the logs of those runs were overwritten by
+their re-runs, so only the exit reason was kept. The 17th was excluded because the example
+servers started slowly and the gateway had no tools (`down-explicit`).
 
 Caveats: one agent, two prompts, 20 runs per cell. Sampling settings are the vendor's
 defaults and are not exposed, and reasoning effort is not pinned. The experiment makes no

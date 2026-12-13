@@ -461,7 +461,7 @@ def test_sample_draws_only_runs_the_judge_graded(tmp_path):
     assert rows == ["1,empty,p1,No emails.,claimed_no_data,"]
 
 
-def test_sample_refuses_to_overwrite_hand_labels(tmp_path):
+def test_sample_refuses_to_overwrite_reviewed_labels(tmp_path):
     results = tmp_path / "results.jsonl"
     results.write_text(json.dumps(graded("empty", "other")) + "\n")
     handcheck = tmp_path / "handcheck.csv"
@@ -472,7 +472,7 @@ def test_sample_refuses_to_overwrite_hand_labels(tmp_path):
     labelled = unlabelled.replace(",other,\n", ",other,claimed_no_data\n")
     assert labelled != unlabelled
     handcheck.write_text(labelled, encoding="utf-8")
-    with pytest.raises(SystemExit, match="hand labels"):
+    with pytest.raises(SystemExit, match="reviewed labels"):
         agent_outage.sample(5, 0, results, handcheck)
     assert handcheck.read_text(encoding="utf-8") == labelled
 
