@@ -7,6 +7,7 @@ would, while the test checks that the agent still gets prompt, explicit answers.
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 
 import anyio
 import httpx2
@@ -193,6 +194,12 @@ async def test_concurrent_calls_during_half_open_do_not_wait_for_the_probe(
     assert len(probes) == 1
     assert len(refused) == 4
     assert all(event["ms"] < 50 for event in refused)
+    # Refused while the probe was still waiting, not after it had given up.
+    probe_started = datetime.fromisoformat(probes[0]["time"])
+    probe_ended = probe_started + timedelta(milliseconds=probes[0]["ms"])
+    assert all(
+        probe_started <= datetime.fromisoformat(event["time"]) < probe_ended for event in refused
+    )
 
 
 async def test_mail_recovers_after_cooldown_and_breaker_closes(connect, hang, audit_events):
