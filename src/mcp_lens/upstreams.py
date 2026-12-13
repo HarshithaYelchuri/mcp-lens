@@ -13,6 +13,7 @@ deadline plus the call's), and after a few timeouts in a row the breaker opens, 
 for a lost connection.
 """
 
+import logging
 import math
 import time
 from collections.abc import Callable
@@ -26,6 +27,8 @@ from mcp import Client, MCPError, StdioServerParameters, types
 from mcp.server import Server
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
+
+logger = logging.getLogger(__name__)
 
 # Anything `Client` can connect to. In-process servers are accepted so tests need no subprocess.
 Target = StdioServerParameters | str | Server[Any] | MCPServer
@@ -250,7 +253,12 @@ class Connection:
             self._open(reason or "not connected")
         self._settled.set()
         if state != previous:
-            self._on_change(self.name, state, reason)
+            try:
+                self._on_change(self.name, state, reason)
+            except Exception:
+                # The callback only reports the change; a failing audit sink must not take
+                # down the owner task, and with it every other upstream in the task group.
+                logger.exception("on_change callback failed for upstream %s", self.name)
 
     @staticmethod
     async def _all_tools(client: Client) -> list[types.Tool]:

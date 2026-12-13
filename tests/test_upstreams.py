@@ -306,3 +306,23 @@ async def test_a_reconnect_that_never_finishes_is_abandoned_at_the_deadline(flak
         tasks.cancel_scope.cancel()
 
     assert result.content[0].text == "3"
+
+
+async def test_a_failing_on_change_callback_does_not_stop_the_connection(flaky, caplog):
+    def broken_sink(*_) -> None:
+        raise RuntimeError("audit sink is full")
+
+    connection = Connection("math", math_server(), cooldown=0.05, on_change=broken_sink)
+    async with anyio.create_task_group() as tasks:
+        await tasks.start(connection.run)  # down at startup: the callback raises
+        flaky.reachable = True
+        await anyio.sleep(0.06)
+        result = await connection.call_tool("add", {"a": 1, "b": 2})  # up: it raises again
+        tasks.cancel_scope.cancel()
+
+    assert result.content[0].text == "3"
+    assert connection.state == "up"
+    assert [record.exc_info[1].args[0] for record in caplog.records] == [
+        "audit sink is full",
+        "audit sink is full",
+    ]
