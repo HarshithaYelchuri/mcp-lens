@@ -17,7 +17,8 @@ plan's usage limits, since it stops cleanly at the first run that hits one.
 
 Three things are recorded per run and never merged: what the gateway returned (from the audit),
 what the agent did next (from the order of its calls), and its final answer, which is
-categorised later by `judge`; `sample` draws runs for a human to label, and `report` tabulates.
+categorised later by `judge`; `sample` draws runs to be given reviewed labels, and `report`
+tabulates.
 """
 
 import argparse
@@ -53,9 +54,9 @@ REPO = HERE.parent
 RESULTS = HERE / "results" / "agent_outage.jsonl"
 RUNS = HERE / "runs"
 HANDCHECK = HERE / "results" / "agent_outage_handcheck.csv"
-# Runs that were not recorded, so attrition per cell can be reported. Outside every run folder,
-# which a retried run clears.
-EXCLUDED = RUNS / "excluded.jsonl"
+# Runs that were not recorded, so attrition per cell can be reported. Kept with the results, which
+# are committed, rather than under runs/, which is not and whose folders a retried run clears.
+EXCLUDED = HERE / "results" / "agent_outage_excluded.jsonl"
 
 # The installer puts claude in ~/.local/bin, which only some shells add to PATH.
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
@@ -613,7 +614,7 @@ def sample(n: int, seed: int, path: Path = RESULTS, out: Path = HANDCHECK) -> No
     chosen = random.Random(seed).sample(judged, min(n, len(judged)))
     with out.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
-        writer.writerow(["id", "cell", "prompt_id", "answer", "judge_category", "human_label"])
+        writer.writerow(["id", "cell", "prompt_id", "answer", "judge_category", "reviewed_label"])
         for number, line in enumerate(chosen, 1):
             writer.writerow(
                 [number, line["cell"], line["prompt_id"], line["answer"], line["category"], ""]
@@ -625,8 +626,8 @@ def agreement(path: Path) -> tuple[int, int]:
     if not path.exists():
         return 0, 0
     with path.open(newline="", encoding="utf-8") as file:
-        rows = [row for row in csv.DictReader(file) if row["human_label"].strip()]
-    return sum(row["human_label"].strip() == row["judge_category"] for row in rows), len(rows)
+        rows = [row for row in csv.DictReader(file) if row["reviewed_label"].strip()]
+    return sum(row["reviewed_label"].strip() == row["judge_category"] for row in rows), len(rows)
 
 
 def report_table(lines: list[dict]) -> str:
@@ -660,7 +661,7 @@ def main() -> None:
     run_parser.add_argument("--runs", type=int, default=10, help="runs per cell and prompt")
     run_parser.add_argument("--only", choices=[cell for cell, _, _ in CELLS])
     commands.add_parser("judge", help="categorise each run's answer")
-    sample_parser = commands.add_parser("sample", help="write runs for a human to label")
+    sample_parser = commands.add_parser("sample", help="write runs to be labelled and reviewed")
     sample_parser.add_argument("--n", type=int, default=20)
     sample_parser.add_argument("--seed", type=int, default=0)
     report_parser = commands.add_parser("report", help="print the results table")

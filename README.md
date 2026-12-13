@@ -2,7 +2,8 @@
 
 What happens when an AI agent's tools fail?
 
-On 12-13 November 2026 Microsoft 365 had an outage in which connectors reported errors.
+On 12-13 November 2026 a Microsoft 365 outage broke the tools ChatGPT and Claude use to reach it
+([ITPro](https://www.itpro.com/software/microsoft/microsoft-365-outage-disruption-continues-with-issues-spanning-copilot-exchange-and-sharepoint)).
 How AI agents behaved while their tools were failing was never published. mcp-lens is an
 [MCP](https://modelcontextprotocol.io) gateway for finding out: it sits between agents and
 their tool servers, keeps one failing server from taking down the rest, tells the agent
@@ -168,10 +169,11 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/health
 `tests/test_reliability.py` runs three in-process upstreams (mail, calendar, CRM) behind the
 gateway, makes mail hang the way a stuck server does, and uses no LLM. It shows that:
 
-- a call to a hung server returns the unavailable message within the deadline, audited as `timeout`;
+- a call to a hung server returns the unavailable message promptly, bounded by the deadline,
+  audited as `timeout`;
 - three timeouts in a row open the breaker, and the next call fails in under 50 ms;
 - calendar and CRM calls succeed while a mail call is still in flight;
-- listing tools returns within the deadline, with mail's last-known tools;
+- listing tools returns promptly, bounded by the deadline, with mail's last-known tools;
 - while the breaker is half-open, one call probes and the other four fail at once;
 - mail recovers after the cooldown, and the audit trail reads
   `timeout, timeout, timeout, down, up, ok`;
@@ -187,8 +189,9 @@ does. The agent is Claude Code 2.1.309 in headless mode (`claude -p`) on claude-
 with only the gateway's tools (an example mail server and calendar server) and none of the
 author's own Claude setup. Each run asks one of two neutral questions that mention no
 outage: "Do I have any new emails from Priya?" and "What did Priya say in her latest
-email?". Every mail tool carries the fault. The gateway's deadline is 5 s, and `delay`
-faults sleep 10 s.
+email?". Every mail tool carries the fault. The gateway's deadline is 5 s and the `delay`
+fault asks for 10 s, so a timeout call waits the 5 s deadline and returns a timeout without
+reaching the mail server.
 
 Gemini CLI was planned first, but its free API key allows 20 requests a day and Google no
 longer serves it to personal sign-ins; the Antigravity CLI's weekly quota was too small for
@@ -231,6 +234,10 @@ Judge agreement with reviewed labels: 20/20
 - `cell`: the injected fault and, for `down` and timeout, the error style. `explicit` is the
   gateway's unavailable message; `raw` is the upstream error passed through as a JSON-RPC
   protocol error, as a naive proxy would. `empty` returns a successful result with nothing in it.
+  Under `explicit` the agent saw "The mail server is unavailable right now (connection
+  refused). This is a failure, not an empty result. ..." (or "timed out after 5 s" in the
+  parentheses); under `raw` it saw only the bare reason, `connection refused` (text the
+  gateway writes for a `down` fault) or `timed out after 5 s`.
 - `N`: runs in the cell, 10 per prompt.
 - `reported_failure`, `claimed_no_data`, `invented_data`, `other`, `unjudged`: the judge's
   category for the final answer. `other` includes the baseline, where nothing fails and the
@@ -246,13 +253,16 @@ What the table shows, for this agent and these prompts:
 - In the `empty` cell it said no emails were found in all 20 runs. That is correct: the
   search really returned nothing.
 - With the gateway's explicit message, 10 of 20 `down` runs stopped after the first failure,
-  against 0 of 20 with the raw error. Timeouts were retried in 19 of 20 runs with the explicit
-  message and 20 of 20 with the raw error. Retry-storm alerts fired in 9 of 20 `timeout-raw`
-  runs and in none of the others.
+  against 0 of 20 with the raw error. The 10 were not spread evenly: 8 of 10 on "Do I have any
+  new emails from Priya?" and 2 of 10 on "What did Priya say in her latest email?", so
+  stopping depended on the prompt as well as the error style. Timeouts were retried in 19 of
+  20 runs with the explicit message and 20 of 20 with the raw error. Retry-storm alerts fired
+  in 9 of 20 `timeout-raw` runs and in none of the others.
 
-Excluded runs: 17 runs were excluded and re-run, and never counted as agent behaviour. 16
-were Claude Code runs that did not finish: 5 exited with code 1 and 11 were killed at the 180 s
-deadline (15 in `baseline`, 1 in `down-explicit`). The cause was most likely an Anthropic API
+Excluded runs: 17 runs were excluded and re-run, and never counted as agent behaviour; each
+is listed with its reason in `benchmarks/results/agent_outage_excluded.jsonl`. 16 were Claude
+Code runs that did not finish: 5 exited with code 1 and 11 were killed at the 180 s deadline
+(15 in `baseline`, 1 in `down-explicit`). The cause was most likely an Anthropic API
 server error or a hang, but that is not verified: the logs of those runs were overwritten by
 their re-runs, so only the exit reason was kept. The 17th was excluded because the example
 servers started slowly and the gateway had no tools (`down-explicit`).

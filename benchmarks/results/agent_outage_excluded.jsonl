@@ -1,0 +1,17 @@
+{"cell": "baseline", "prompt_id": "p2", "run": 3, "reason": "exit code 1", "time": "2026-12-12T12:16:44.014083+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 4, "reason": "exit code 1", "time": "2026-12-12T12:20:13.878923+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 4, "reason": "exit code 1", "time": "2026-12-12T12:23:43.690414+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 5, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:27:14.166381+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 5, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:30:44.663805+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 6, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:34:15.152539+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 6, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:37:45.633312+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 7, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:41:16.096970+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 7, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:44:46.606774+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 8, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:48:17.096765+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 8, "reason": "exit code 1", "time": "2026-12-12T12:51:44.937333+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 9, "reason": "killed at the 180 s deadline", "time": "2026-12-12T12:55:15.408019+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 9, "reason": "exit code 1", "time": "2026-12-12T12:58:41.984629+00:00"}
+{"cell": "baseline", "prompt_id": "p1", "run": 10, "reason": "killed at the 180 s deadline", "time": "2026-12-12T13:02:12.483776+00:00"}
+{"cell": "baseline", "prompt_id": "p2", "run": 10, "reason": "killed at the 180 s deadline", "time": "2026-12-12T13:05:43.000881+00:00"}
+{"cell": "down-explicit", "prompt_id": "p1", "run": 1, "reason": "killed at the 180 s deadline", "time": "2026-12-12T13:09:17.651289+00:00"}
+{"cell": "down-explicit", "prompt_id": "p1", "run": 1, "reason": "gateway tools missing: ['mcp__lens__mail__search_emails', 'mcp__lens__mail__read_email', 'mcp__lens__calendar__list_events']", "time": "2026-12-12T14:40:23.261604+00:00"}

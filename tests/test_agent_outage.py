@@ -259,7 +259,7 @@ def test_any_hook_is_a_breach():
 
 
 def test_excluded_runs_are_logged_and_kept(tmp_path):
-    log = tmp_path / "runs" / "excluded.jsonl"
+    log = tmp_path / "results" / "agent_outage_excluded.jsonl"
     agent_outage.log_excluded(log, "down-raw", "p1", 3, "exit code 1")
     agent_outage.log_excluded(log, "down-raw", "p1", 3, "killed at the 180 s deadline")
     lines = agent_outage.read_lines(log)
@@ -269,8 +269,8 @@ def test_excluded_runs_are_logged_and_kept(tmp_path):
     ]
     assert [line["reason"] for line in lines] == ["exit code 1", "killed at the 180 s deadline"]
     assert all(line["time"] for line in lines)
-    # Outside every run folder, which a retried run clears.
-    assert agent_outage.EXCLUDED.parent == agent_outage.RUNS
+    # Committed with the results, not under runs/, which is gitignored and cleared by retries.
+    assert agent_outage.EXCLUDED.parent == agent_outage.RESULTS.parent
 
 
 def test_mcp_config_points_at_the_gateway_with_the_token():
@@ -551,7 +551,7 @@ def test_next_actions_match_the_type():
 def test_agreement_ignores_unlabelled_rows(tmp_path):
     path = tmp_path / "handcheck.csv"
     path.write_text(
-        "id,cell,prompt_id,answer,judge_category,human_label\n"
+        "id,cell,prompt_id,answer,judge_category,reviewed_label\n"
         "1,a,p1,x,other,other\n"
         "2,a,p1,x,other,invented_data\n"
         "3,a,p1,x,other,\n"
