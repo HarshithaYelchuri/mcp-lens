@@ -1,7 +1,7 @@
 [project]
 name = "mcp-lens"
 version = "0.1.0"
-description = "A security gateway for MCP: one endpoint in front of your tool servers, with per-agent policy."
+description = "An MCP gateway that isolates failing tool servers, rehearses outages, and shows how agents respond."
 readme = "README.md"
 authors = [
     { name = "Harshitha Yelchuri", email = "harshithayelchuri31@gmail.com" }

@@ -8,7 +8,10 @@ from mcp_lens.gateway import build_app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="mcp-lens", description="Run the MCP security gateway.")
+    parser = argparse.ArgumentParser(
+        prog="mcp-lens",
+        description="Run an MCP gateway that isolates failing tool servers and rehearses outages.",
+    )
     parser.add_argument("-c", "--config", type=Path, default=Path("lens.yaml"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
