@@ -11,3 +11,9 @@ wheels/
 
 # Downloaded benchmark data
 benchmarks/.cache/
+
+# Agent outage experiment transcripts
+benchmarks/runs/
+
+# A results rewrite in progress (agent_outage.write_lines)
+benchmarks/results/*.tmp

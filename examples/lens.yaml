@@ -3,6 +3,12 @@ upstreams:
     command: python
     args: [examples/notes_server.py]
 
+# Rehearse an outage: inject failures into matching calls (kind: down, delay, error or empty).
+# faults:
+#   - match: "notes/read_note"
+#     kind: delay
+#     seconds: 3
+
 agents:
   # Can read notes but never delete them.
   assistant:

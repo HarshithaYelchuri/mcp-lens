@@ -7,40 +7,50 @@ and can only call, the tools its policy allows, and every call is audited.
 
 Upstream servers are not trusted either: a tool whose definition tries to instruct the
 model is withheld, and a result that does the same is replaced before the agent sees it.
+
+Nor are they assumed to be up. Each upstream is connected on its own, so the gateway starts
+and keeps serving with some of them down, and a call to one that cannot be reached gets an
+explicit "unavailable" result rather than a hang or an ambiguous error.
 """
 
 import hashlib
 import json
+import logging
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
-from mcp import Client, MCPError, StdioServerParameters, types
+import anyio
+from mcp import MCPError, types
 from mcp.server import Server
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import ServerRequestContext
-from mcp.server.mcpserver import MCPServer
-from mcp_types import INVALID_PARAMS, INVALID_REQUEST
+from mcp_types import CONNECTION_CLOSED, INVALID_PARAMS, INVALID_REQUEST, REQUEST_TIMEOUT
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
-from mcp_lens.config import Agent
+from mcp_lens.config import Agent, Fault, find_fault
 from mcp_lens.detect import scan_result, scan_tool
+from mcp_lens.retries import RetryWatch
+from mcp_lens.upstreams import COOLDOWN, DEFAULT_TIMEOUT, Connection, Target, Unavailable
+
+logger = logging.getLogger(__name__)
 
 # Double underscore rather than "." or "/": LLM APIs restrict tool names to [A-Za-z0-9_-].
 SEPARATOR = "__"
 
-# Anything `Client` can connect to. In-process servers are accepted so tests need no subprocess.
-Target = StdioServerParameters | str | Server[Any] | MCPServer
-
-Upstreams = dict[str, Client]
+Upstreams = dict[str, Connection]
 Context = ServerRequestContext[Upstreams]
 
-# Receives one event per tool call: who called what, with which arguments, and how it ended.
+# Receives one event per tool call (who called what, with which arguments, and how it ended)
+# and one per upstream going down or coming back up.
 Audit = Callable[[dict[str, Any]], None]
 
 
@@ -55,15 +65,45 @@ def build_app(
     *,
     audit: Audit = audit_to_stdout,
     host: str = "127.0.0.1",
+    timeout: float = DEFAULT_TIMEOUT,
+    timeouts: Mapping[str, float] | None = None,
+    cooldown: float = COOLDOWN,
+    faults: Sequence[Fault] = (),
+    error_style: Literal["explicit", "raw"] = "explicit",
 ) -> Starlette:
-    """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth."""
-    return _build_server(targets, agents, audit).streamable_http_app(
+    """The gateway as an ASGI app, serving Streamable HTTP at /mcp behind bearer auth.
+
+    `timeout` bounds every request to an upstream; `timeouts` overrides it per upstream.
+    `faults` are injected into matching calls, never into listings or the breaker. With
+    `error_style="raw"` an outage is raised as a protocol error instead of an explicit result.
+    """
+    deadlines = {name: (timeouts or {}).get(name, timeout) for name in targets}
+    tokens = _AgentTokens(agents)
+    live: Upstreams = {}
+    app = _build_server(
+        targets, agents, audit, deadlines, cooldown, faults, error_style, live
+    ).streamable_http_app(
         host=host,
-        token_verifier=_AgentTokens(agents),
+        token_verifier=tokens,
         # The SDK only enables bearer auth alongside OAuth settings. Tokens here are static,
         # so there is no authorization server to advertise and the issuer is never served.
         auth=AuthSettings(issuer_url=AnyHttpUrl("http://localhost"), resource_server_url=None),
     )
+
+    async def health(request: Request) -> Response:
+        # The SDK's auth middleware only wraps /mcp, so the same check is repeated here.
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        access = await tokens.verify_token(token) if scheme.lower() == "bearer" else None
+        if access is None:
+            return Response(status_code=401)
+        # Only upstreams the agent may use, so health cannot reveal what its policy hides.
+        agent = agents[access.client_id]
+        return JSONResponse(
+            {name: _health(connection) for name, connection in live.items() if agent.may_use(name)}
+        )
+
+    app.router.routes.append(Route("/health", health))
+    return app
 
 
 class _AgentTokens:
@@ -85,15 +125,51 @@ def _digest(token: str) -> bytes:
 
 
 def _build_server(
-    targets: Mapping[str, Target], agents: Mapping[str, Agent], audit: Audit
+    targets: Mapping[str, Target],
+    agents: Mapping[str, Agent],
+    audit: Audit,
+    deadlines: Mapping[str, float],
+    cooldown: float,
+    faults: Sequence[Fault],
+    error_style: str,
+    live: Upstreams,
 ) -> Server[Upstreams]:
+    watch = RetryWatch()
+    record = audit
+
+    def audit(event: dict[str, Any]) -> None:
+        record(event)
+        # Alert-only: the call has already happened and is never held back for this.
+        for alert in watch.observe(event, time.monotonic()):
+            record({"time": _now()} | alert)
+
     @asynccontextmanager
     async def lifespan(_: Server[Upstreams]) -> AsyncIterator[Upstreams]:
-        async with AsyncExitStack() as stack:
-            yield {
-                name: await stack.enter_async_context(Client(target))
-                for name, target in targets.items()
-            }
+        connections = {
+            name: Connection(
+                name,
+                target,
+                timeout=deadlines[name],
+                cooldown=cooldown,
+                on_change=upstream_changed,
+            )
+            for name, target in targets.items()
+        }
+        # Shared with the health route, which reads state and never touches the connections.
+        live.update(connections)
+        async with anyio.create_task_group() as owners:
+            # Connected concurrently, so one slow upstream does not hold up the others.
+            async with anyio.create_task_group() as starting:
+                for connection in connections.values():
+                    starting.start_soon(owners.start, connection.run)
+            yield connections
+            owners.cancel_scope.cancel()
+            live.clear()
+
+    def upstream_changed(upstream: str, state: str, reason: str | None) -> None:
+        if state == "down":
+            logger.warning("upstream %s is down: %s", upstream, reason)
+        audit({"time": _now(), "upstream": upstream, "state": state, "reason": reason})
 
     def caller() -> tuple[str, Agent]:
         token = get_access_token()
@@ -119,9 +195,20 @@ def _build_server(
         ctx: Context, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
         _, agent = caller()
+        listings: dict[str, list[types.Tool]] = {}
+
+        async def fetch(upstream: str, connection: Connection) -> None:
+            listings[upstream] = await connection.list_tools()
+
+        # Concurrent, so an upstream that is slow to answer does not hold up the others.
+        async with anyio.create_task_group() as fetches:
+            for upstream, connection in ctx.lifespan_context.items():
+                fetches.start_soon(fetch, upstream, connection)
+
         tools: list[types.Tool] = []
-        for upstream, client in ctx.lifespan_context.items():
-            for tool in await _all_tools(client):
+        # In configuration order rather than the order the listings arrived in.
+        for upstream in ctx.lifespan_context:
+            for tool in listings[upstream]:
                 exposed = f"{upstream}{SEPARATOR}{tool.name}"
                 # Scanned whoever is asking, so a poisoned tool is reported even if the
                 # only agents connected are ones that could not have used it.
@@ -138,11 +225,11 @@ def _build_server(
             "arguments": params.arguments or {},
         }
         upstream, _, tool = params.name.partition(SEPARATOR)
-        client = ctx.lifespan_context.get(upstream)
+        connection = ctx.lifespan_context.get(upstream)
         # Policy is checked before the upstream is asked, and a refusal reads the same as
         # an unknown name, so an agent cannot probe for tools it is not allowed to see.
         if (
-            client is None
+            connection is None
             or not tool
             or not agent.permits(upstream, tool)
             or params.name in quarantined
@@ -152,14 +239,43 @@ def _build_server(
 
         started = time.perf_counter()
         outcome = "failed"  # until the upstream answers; also covers a cancelled call
+        fault = find_fault(faults, upstream, tool)
+        if fault:
+            event["fault"] = fault.kind
         try:
-            result = await client.call_tool(tool, params.arguments)
+            if fault and fault.kind == "error":
+                outcome = "error"
+                return _text_error(fault.message or "")
+            if fault and fault.kind == "empty":
+                outcome = "ok"
+                return types.CallToolResult(content=[])
+            if fault and fault.kind == "down":
+                raise Unavailable("connection refused")
+            deadline = deadlines[upstream]
+            if fault and fault.kind == "delay":
+                await anyio.sleep(min(fault.seconds or 0, deadline))
+                if (fault.seconds or 0) >= deadline:
+                    raise Unavailable(f"timed out after {deadline:g} s", timed_out=True)
+            result = await connection.call_tool(tool, params.arguments)
+            if fault and fault.kind == "lost_response":
+                # The upstream did run the tool; only its answer is lost. The agent sees the
+                # same timeout as a real one, and the audit keeps what actually happened.
+                event["upstream_outcome"] = "error" if result.is_error else "ok"
+                await anyio.sleep(max(0.0, deadline - (time.perf_counter() - started)))
+                raise Unavailable(f"timed out after {deadline:g} s", timed_out=True)
             if findings := scan_result(result):
                 outcome = "blocked"
                 event["findings"] = findings
                 return _blocked(findings)
             outcome = "error" if result.is_error else "ok"
             return result
+        except Unavailable as error:
+            outcome = "timeout" if error.timed_out else "unavailable"
+            event["reason"] = error.reason
+            if error_style == "raw":
+                code = REQUEST_TIMEOUT if error.timed_out else CONNECTION_CLOSED
+                raise MCPError(code, error.reason) from error
+            return unavailable_result(upstream, error.reason)
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
             audit(event | {"outcome": outcome, "ms": elapsed_ms})
@@ -172,8 +288,36 @@ def _build_server(
     )
 
 
+def _health(connection: Connection) -> dict[str, str | None]:
+    def stamp(moment: datetime | None) -> str | None:
+        return moment.isoformat(timespec="milliseconds") if moment else None
+
+    return {
+        "status": connection.state,
+        "last_error": connection.last_error,
+        "last_success": stamp(connection.last_success),
+        "last_change": stamp(connection.last_change),
+    }
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def unavailable_result(upstream: str, reason: str) -> types.CallToolResult:
+    # Worded so the model reports an outage instead of reading it as "there is no data".
+    text = (
+        f"The {upstream} server is unavailable right now ({reason}). This is a failure, "
+        "not an empty result. Tell the user this tool could not be reached; "
+        "do not assume there is no data."
+    )
+    return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=text)])
+
+
+def _text_error(message: str) -> types.CallToolResult:
+    return types.CallToolResult(
+        is_error=True, content=[types.TextContent(type="text", text=message)]
+    )
 
 
 def _blocked(findings: list[str]) -> types.CallToolResult:
@@ -184,14 +328,3 @@ def _blocked(findings: list[str]) -> types.CallToolResult:
         "Tell the user the result was blocked."
     )
     return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=text)])
-
-
-async def _all_tools(client: Client) -> list[types.Tool]:
-    tools: list[types.Tool] = []
-    cursor: str | None = None
-    while True:
-        page = await client.list_tools(cursor=cursor)
-        tools.extend(page.tools)
-        cursor = page.next_cursor
-        if cursor is None:
-            return tools

@@ -2,7 +2,7 @@ from datetime import datetime
 
 import httpx2
 import pytest
-from mcp import MCPError
+from mcp import MCPError, StdioServerParameters
 
 from mcp_lens.config import Agent
 from mcp_lens.gateway import build_app
@@ -196,3 +196,69 @@ def test_agents_cannot_share_a_token(upstreams, monkeypatch):
 
     with pytest.raises(ValueError, match="share the same token"):
         build_app(upstreams, agents)
+
+
+@pytest.fixture
+def extra() -> dict:
+    """Upstreams a test adds to the shared ones by parametrizing this."""
+    return {}
+
+
+@pytest.fixture
+def upstreams(upstreams, extra):
+    return upstreams | extra
+
+
+def health_url(gateway_url: str) -> str:
+    return gateway_url.removesuffix("/mcp") + "/health"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic admin-secret"}],
+    ids=["no token", "wrong token", "wrong scheme"],
+)
+async def test_health_requires_a_valid_token(gateway_url, headers):
+    async with httpx2.AsyncClient(headers=headers) as http:
+        response = await http.get(health_url(gateway_url))
+
+    assert response.status_code == 401
+
+
+async def test_health_reports_every_upstream_as_up(gateway_url):
+    headers = {"Authorization": "Bearer admin-secret"}
+    async with httpx2.AsyncClient(headers=headers) as http:
+        response = await http.get(health_url(gateway_url))
+
+    assert response.status_code == 200
+    report = response.json()
+    assert set(report) == {"math", "notes", "web"}
+    for entry in report.values():
+        assert entry["status"] == "up"
+        assert entry["last_error"] is None
+        datetime.fromisoformat(entry["last_success"])
+        datetime.fromisoformat(entry["last_change"])
+
+
+@pytest.mark.parametrize(
+    "extra", [{"dead": StdioServerParameters(command="this-command-does-not-exist")}]
+)
+async def test_health_reports_a_dead_upstream_with_its_error(gateway_url):
+    headers = {"Authorization": "Bearer admin-secret"}
+    async with httpx2.AsyncClient(headers=headers) as http:
+        report = (await http.get(health_url(gateway_url))).json()
+
+    assert report["math"]["status"] == "up"
+    assert report["dead"]["status"] == "down"
+    assert report["dead"]["last_error"]
+    assert report["dead"]["last_success"] is None
+    datetime.fromisoformat(report["dead"]["last_change"])
+
+
+async def test_health_shows_an_agent_only_the_upstreams_it_may_use(gateway_url):
+    headers = {"Authorization": "Bearer reader-secret"}
+    async with httpx2.AsyncClient(headers=headers) as http:
+        response = await http.get(health_url(gateway_url))
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"notes"}
