@@ -2,9 +2,10 @@
 
 What happens when an AI agent's tools fail?
 
-On 12-13 November 2026 a Microsoft 365 outage broke the tools ChatGPT and Claude use to reach it
+On 12-13 November 2026 a Microsoft 365 outage hit Copilot, Exchange and SharePoint, and the
+connectors ChatGPT and Claude use to reach them may have been broken too
 ([ITPro](https://www.itpro.com/software/microsoft/microsoft-365-outage-disruption-continues-with-issues-spanning-copilot-exchange-and-sharepoint)).
-How AI agents behaved while their tools were failing was never published. mcp-lens is an
+When a tool fails like that, what does the agent tell its user? mcp-lens is an
 [MCP](https://modelcontextprotocol.io) gateway for finding out: it sits between agents and
 their tool servers, keeps one failing server from taking down the rest, tells the agent
 plainly when a tool is unavailable, and lets you inject the same failures on demand and
